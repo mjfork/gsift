@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "gsift": {
+      "command": "gsift",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}
