@@ -11,11 +11,16 @@ from gsift.core.config import EmbeddingConfig
 
 logger = logging.getLogger(__name__)
 
-# Model dimension lookup (avoid loading model just for dimensions)
+# Model dimension lookup (avoid loading model just for dimensions).
+# OpenAI API-based models are included so migrate-embeddings can plan the
+# migration without loading the model.  Actual embedding calls for those
+# models require the OPENAI_API_KEY env var and a compatible embedder.
 MODEL_DIMENSIONS = {
     "sentence-transformers/all-MiniLM-L6-v2": 384,
     "sentence-transformers/all-mpnet-base-v2": 768,
     "sentence-transformers/multi-qa-MiniLM-L6-dot-v1": 384,
+    "text-embedding-3-small": 1536,
+    "text-embedding-3-large": 3072,
 }
 
 

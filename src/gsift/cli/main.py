@@ -8,6 +8,7 @@ This module provides the main Typer CLI application with:
 """
 
 import json
+import os
 import sys
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
@@ -100,7 +101,9 @@ def main(
         raise typer.Exit(code=0)
 
     # Load configuration
+    from gsift.core.config import get_config_file
     config = load_config()
+    _config_file_exists = get_config_file().exists()
 
     # Determine effective profile
     effective_profile = profile
@@ -117,9 +120,149 @@ def main(
         "config": config,
     }
 
+    # First-run detection: if no config.yaml exists and the user isn't already
+    # running `init` or `version`, print a one-line hint to stderr.
+    if (
+        not _config_file_exists
+        and ctx.invoked_subcommand not in (None, "init", "version")
+        and not show_version
+    ):
+        typer.echo(
+            "Hint: no config found — run 'gsift init' to get started.",
+            err=True,
+        )
+
     # Show help if no subcommand
     if ctx.invoked_subcommand is None:
         typer.echo(ctx.get_help())
+
+
+@app.command()
+def init(ctx: typer.Context) -> None:
+    """Interactive setup wizard — from zero to first search in 10 minutes.
+
+    Creates ~/.config/gsift/config.yaml with your chosen authentication method,
+    Drive folder, and API key.
+
+    Examples:
+        gsift init
+        gsift --profile work init
+    """
+    import secrets
+    import shutil
+
+    from gsift.core.config import (
+        IndexConfig,
+        IndexPathConfig,
+        ProfileConfig,
+        ServerConfig,
+        extract_drive_id,
+        get_config_dir,
+        get_config_file,
+        save_config,
+    )
+
+    cli_ctx = get_ctx(ctx)
+    profile_name = cli_ctx.get("profile", "default")
+    config = cli_ctx.get("config")
+
+    config_file = get_config_file()
+    config_dir = get_config_dir()
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    typer.echo(f"gsift init — setting up profile '{profile_name}'")
+    typer.echo()
+
+    # ── Step 1: Auth method ───────────────────────────────────────────────────
+    typer.echo("Authentication method:")
+    typer.echo("  [1] OAuth (personal Drive — recommended for most users)")
+    typer.echo("  [2] Service account (shared Drive / server deployments)")
+    auth_choice = typer.prompt("Choose", default="1").strip()
+
+    service_account_path: Optional[str] = None
+    oauth_client_secret_path: Optional[str] = None
+
+    if auth_choice == "2":
+        raw_sa = typer.prompt("Path to service account JSON file").strip()
+        sa_path = Path(raw_sa).expanduser()
+        if not sa_path.exists():
+            typer.echo(f"Error: file not found: {sa_path}", err=True)
+            raise typer.Exit(code=1)
+        dest = config_dir / sa_path.name
+        if dest != sa_path:
+            shutil.copy2(sa_path, dest)
+            typer.echo(f"  Copied to {dest}")
+        service_account_path = str(dest)
+    else:
+        raw_cs = typer.prompt("Path to client_secret.json").strip()
+        cs_path = Path(raw_cs).expanduser()
+        if not cs_path.exists():
+            typer.echo(f"Error: file not found: {cs_path}", err=True)
+            raise typer.Exit(code=1)
+        dest = config_dir / cs_path.name
+        if dest != cs_path:
+            shutil.copy2(cs_path, dest)
+            typer.echo(f"  Copied to {dest}")
+        oauth_client_secret_path = str(dest)
+
+    # ── Step 2: Folder to index ───────────────────────────────────────────────
+    typer.echo()
+    raw_folder = typer.prompt(
+        'Folder to index (Drive URL, folder ID, or "root" for all of My Drive)',
+        default="root",
+    ).strip()
+    folder_id = extract_drive_id(raw_folder)
+    if not folder_id:
+        typer.echo(f"Error: could not extract a Drive folder ID from: {raw_folder}", err=True)
+        raise typer.Exit(code=1)
+
+    # ── Step 3: Server API key ────────────────────────────────────────────────
+    typer.echo()
+    raw_key = typer.prompt(
+        "Server API key (leave blank to auto-generate)",
+        default="",
+        hide_input=False,
+    ).strip()
+    api_key: Optional[str] = raw_key if raw_key else secrets.token_hex(32)
+    generated = not raw_key
+
+    # ── Step 4: Write config ──────────────────────────────────────────────────
+    # Preserve any existing profiles; update or create the target profile.
+    profile = config.profiles.get(profile_name, ProfileConfig())
+    if service_account_path:
+        profile.service_account = service_account_path
+    if oauth_client_secret_path:
+        profile.oauth_client_secret = oauth_client_secret_path
+    profile.index = IndexConfig(paths=[IndexPathConfig(path=folder_id)])
+    profile.server = ServerConfig(api_key=api_key)
+    config.profiles[profile_name] = profile
+
+    try:
+        save_config(config)
+    except OSError as e:
+        typer.echo(f"Error: failed to write config: {e}", err=True)
+        raise typer.Exit(code=1)
+
+    typer.echo()
+    typer.echo(f"✓ Config written to {config_file}")
+    if oauth_client_secret_path:
+        typer.echo(f"✓ client_secret.json copied to {config_dir}")
+    if generated:
+        typer.echo(f"✓ Generated API key: {api_key}")
+    typer.echo()
+    typer.echo("Next steps:")
+    if oauth_client_secret_path:
+        typer.echo("  gsift auth login          → Authenticate with Google (search)")
+        typer.echo("  gsift auth login-index    → Authenticate with Google (Drive indexing)")
+    typer.echo("  gsift index               → Crawl Drive")
+    typer.echo("  gsift process             → Extract text")
+    typer.echo("  gsift embed               → Generate embeddings")
+    typer.echo("  gsift serve               → Start search server")
+    typer.echo()
+    typer.echo("Tip: run with --copy-url on headless/SSH hosts:")
+    typer.echo("  gsift auth login --copy-url")
+
+    raise typer.Exit(code=0)
 
 
 @app.command()
@@ -167,6 +310,7 @@ def index(
     from gsift.core.config import ensure_data_dir
     from gsift.core.drive import create_drive_service
     from gsift.crawler import CheckpointStore, DriveIndexer, IncrementalSync, hash_paths
+    from gsift.crawler.perm_refresh import run_permission_refresh_batch
     from gsift.storage.metadata import SQLiteMetadataStore
 
     cli_ctx = get_ctx(ctx)
@@ -336,18 +480,45 @@ def index(
                         if retried > 0 and verbose:
                             typer.echo(f"Retried {retried} previously failed files")
 
+                    # Periodic permission refresh (runs after sync, skipped on dry-run)
+                    perm_refreshed = 0
+                    perm_errors = 0
+                    if not dry_run and profile_config.index.permission_refresh_enabled:
+                        perm_refreshed, perm_errors = run_permission_refresh_batch(
+                            drive_service=drive,
+                            metadata_store=metadata_store,
+                            interval_hours=profile_config.index.permission_refresh_interval_hours,
+                            batch_size=profile_config.index.permission_refresh_batch_size,
+                        )
+
                     # Output results
                     if json_output:
                         output = stats.to_dict()
                         output["dry_run"] = dry_run
+                        if profile_config.index.permission_refresh_enabled:
+                            output["permission_refresh"] = {
+                                "refreshed": perm_refreshed,
+                                "errors": perm_errors,
+                            }
                         typer.echo(json.dumps(output, indent=2))
                     elif cron_mode:
                         typer.echo(f"index: {stats.format_summary()}")
+                        if profile_config.index.permission_refresh_enabled:
+                            typer.echo(
+                                f"perm-refresh: {perm_refreshed} refreshed, {perm_errors} errors"
+                            )
                     elif not quiet:
                         prefix = "[DRY RUN] " if dry_run else ""
                         typer.echo(f"{prefix}Sync complete: {stats.format_summary()}")
                         if stats.failed > 0:
                             typer.echo(f"  {stats.failed} failed (will retry on next sync)", err=True)
+                        if not dry_run and profile_config.index.permission_refresh_enabled and (
+                            perm_refreshed > 0 or perm_errors > 0
+                        ):
+                            typer.echo(
+                                f"  Permission refresh: {perm_refreshed} files updated"
+                                + (f", {perm_errors} errors" if perm_errors else "")
+                            )
 
                     raise typer.Exit(code=0 if stats.failed == 0 else 1)
 
@@ -419,18 +590,42 @@ def index(
                     indexed_path_hash=path_hash,
                 )
 
+                # Periodic permission refresh after full crawl
+                # (full crawl already stamps permissions_refreshed_at on every
+                # file via upsert_file_with_permissions, so the batch will be
+                # empty immediately after a fresh crawl — this is intentional)
+                perm_refreshed = 0
+                perm_errors = 0
+                if profile_config.index.permission_refresh_enabled:
+                    perm_refreshed, perm_errors = run_permission_refresh_batch(
+                        drive_service=drive,
+                        metadata_store=metadata_store,
+                        interval_hours=profile_config.index.permission_refresh_interval_hours,
+                        batch_size=profile_config.index.permission_refresh_batch_size,
+                    )
+
                 # Output results
                 if json_output:
-                    typer.echo(json.dumps({
+                    output = {
                         "status": "success" if stats.errors == 0 else "partial",
                         "mode": "full",
                         "files_found": stats.files_found,
                         "folders_processed": stats.folders_processed,
                         "errors": stats.errors,
                         "duration_seconds": stats.duration_seconds,
-                    }))
+                    }
+                    if profile_config.index.permission_refresh_enabled:
+                        output["permission_refresh"] = {
+                            "refreshed": perm_refreshed,
+                            "errors": perm_errors,
+                        }
+                    typer.echo(json.dumps(output))
                 elif cron_mode:
                     typer.echo(f"index: {stats.files_found} files, {stats.errors} errors")
+                    if profile_config.index.permission_refresh_enabled:
+                        typer.echo(
+                            f"perm-refresh: {perm_refreshed} refreshed, {perm_errors} errors"
+                        )
                 elif verbose:
                     typer.echo(
                         f"Index complete: {stats.files_found} files, "
@@ -438,6 +633,13 @@ def index(
                         f"{stats.errors} errors "
                         f"({stats.duration_seconds:.1f}s)"
                     )
+                    if profile_config.index.permission_refresh_enabled and (
+                        perm_refreshed > 0 or perm_errors > 0
+                    ):
+                        typer.echo(
+                            f"  Permission refresh: {perm_refreshed} files updated"
+                            + (f", {perm_errors} errors" if perm_errors else "")
+                        )
                 elif not quiet:
                     typer.echo(f"Index complete: {stats.files_found} files indexed")
                 elif stats.errors > 0:
@@ -542,7 +744,7 @@ def process(
             level=logging.INFO,
             format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         )
-    logger = logging.getLogger("gsift.process")
+    logger = logging.getLogger(__name__)
 
     # Get profile config
     profile_config = config.profiles.get(profile_name)
@@ -640,11 +842,18 @@ def process(
             vector_store = None
             if embed:
                 from gsift.embedding import EmbeddingService
-                from gsift.storage.vectors import ChromaVectorStore
+                from gsift.storage.vectors import ChromaVectorStore, ModelMismatchError
 
                 embedder = EmbeddingService(profile_config.embedding)
-                vector_store = ChromaVectorStore(data_dir)
-                vector_store.initialize()
+                vector_store = ChromaVectorStore(
+                    data_dir, model_slug=profile_config.embedding.model
+                )
+                try:
+                    vector_store.initialize()
+                except ModelMismatchError as e:
+                    err = GsiftError(code="MODEL_MISMATCH", message=str(e))
+                    typer.echo(format_error(err, json_output), err=True)
+                    raise typer.Exit(code=1)
                 # Validate dimensions before processing
                 vector_store.validate_dimensions(embedder.dimensions)
 
@@ -701,6 +910,11 @@ def process(
                         extraction_status="unsupported",
                         extraction_error=f"Unsupported MIME type: {file.mime_type}",
                     )
+                    if vector_store:
+                        try:
+                            vector_store.delete(file.file_id)
+                        except Exception:
+                            pass  # Idempotent — OK if no vector exists
                     stats["failed"] += 1
                     continue
 
@@ -721,8 +935,15 @@ def process(
                             extraction_error=result.error,
                         )
                         stats["failed"] += 1
-                        if verbose:
-                            logger.warning(f"Media extraction failed: {result.error}")
+                        logger.error(
+                            "extraction_failed",
+                            extra={
+                                "event": "extraction_failed",
+                                "file_id": file.file_id,
+                                "error": result.error,
+                                "attempt": 1,
+                            },
+                        )
                         continue
 
                     # Store description as summary (media description IS the summary)
@@ -752,8 +973,15 @@ def process(
                             extraction_error=result.error,
                         )
                         stats["failed"] += 1
-                        if verbose:
-                            logger.warning(f"Extraction failed: {result.error}")
+                        logger.error(
+                            "extraction_failed",
+                            extra={
+                                "event": "extraction_failed",
+                                "file_id": file.file_id,
+                                "error": result.error,
+                                "attempt": 1,
+                            },
+                        )
                         continue
 
                     stats["extracted"] += 1
@@ -763,6 +991,12 @@ def process(
                         file.file_id,
                         extraction_status="completed",
                         summary_status="pending",
+                    )
+
+                    # Persist extracted text so --retry-summaries can skip re-extraction
+                    metadata_store.update_extracted_text(
+                        file_id=file.file_id,
+                        extracted_text=result.content,
                     )
 
                     # Generate summary (passes full content - no truncation)
@@ -791,10 +1025,26 @@ def process(
 
                 # Generate embedding if --embed flag is set
                 if embed and embedder and vector_store:
-                    # Get existing hash for change detection
+                    from gsift.search.permission_filter import (
+                        build_permission_metadata,
+                        compute_perm_hash,
+                    )
+                    # Fetch permissions for this file to attach to the vector.
+                    _fdata = metadata_store.get_file_with_permissions(file.file_id)
+                    _perms = _fdata.get("permissions", []) if _fdata else []
+                    perm_meta = build_permission_metadata(_perms)
+                    new_perm_hash = compute_perm_hash(_perms)
+
+                    # Get existing hashes for change detection.
                     existing_hash = None
+                    existing_perm_hash = None
                     if file.processing_status:
                         existing_hash = file.processing_status.embedding_hash
+                        existing_perm_hash = file.processing_status.perm_hash
+
+                    # Permission change → force re-embed even if content is unchanged.
+                    if new_perm_hash != existing_perm_hash:
+                        existing_hash = None
 
                     embed_result = embedder.embed_one(
                         file_id=file.file_id,
@@ -808,15 +1058,26 @@ def process(
                         vector_store.add(
                             file_id=file.file_id,
                             embedding=embed_result.embedding,
-                            metadata={"path": file.path or "", "name": file.name},
+                            metadata={
+                                "path": file.path or "",
+                                "name": file.name,
+                                **perm_meta,
+                            },
                         )
                         metadata_store.update_embedding_status(
                             file.file_id,
                             embedding_status="completed",
                             embedding_hash=embed_result.content_hash,
+                            perm_hash=new_perm_hash,
                         )
                         stats["embedded"] += 1
                     elif embed_result.error and "unchanged" in embed_result.error.lower():
+                        if new_perm_hash != existing_perm_hash:
+                            vector_store.update_metadata(file.file_id, perm_meta)
+                            metadata_store.update_embedding_status(
+                                file.file_id,
+                                perm_hash=new_perm_hash,
+                            )
                         stats["skipped"] += 1
                         if verbose:
                             logger.info(f"Skipped (unchanged): {file.name}")
@@ -836,31 +1097,39 @@ def process(
                 if verbose:
                     logger.info(f"Re-summarizing: {file.name}")
 
-                # Get extracted content from file.summary field or re-extract
-                # For now, we need to re-extract since content isn't stored
-                extractor = None
-                if workspace_extractor.can_extract(file.mime_type):
-                    extractor = workspace_extractor
-                elif binary_extractor.can_extract(file.mime_type):
-                    extractor = binary_extractor
+                # Use persisted extracted text if available to avoid re-extraction
+                extracted_content = None
+                if (
+                    file.processing_status
+                    and file.processing_status.extracted_text
+                ):
+                    extracted_content = file.processing_status.extracted_text
+                else:
+                    # Fallback: re-extract from Drive
+                    extractor = None
+                    if workspace_extractor.can_extract(file.mime_type):
+                        extractor = workspace_extractor
+                    elif binary_extractor.can_extract(file.mime_type):
+                        extractor = binary_extractor
 
-                if not extractor:
-                    stats["failed"] += 1
-                    continue
+                    if not extractor:
+                        stats["failed"] += 1
+                        continue
 
-                # Re-extract content (needed for summarization)
-                result = extractor.extract(file.file_id, file.mime_type)
-                if not result.success:
-                    metadata_store.update_processing_status(
-                        file.file_id,
-                        summary_status="failed",
-                        summary_error=f"Re-extraction failed: {result.error}",
-                    )
-                    stats["failed"] += 1
-                    continue
+                    result = extractor.extract(file.file_id, file.mime_type)
+                    if not result.success:
+                        metadata_store.update_processing_status(
+                            file.file_id,
+                            summary_status="failed",
+                            summary_error=f"Re-extraction failed: {result.error}",
+                        )
+                        stats["failed"] += 1
+                        continue
+
+                    extracted_content = result.content
 
                 # Generate summary
-                summary_result = summarizer.summarize(file.file_id, result.content)
+                summary_result = summarizer.summarize(file.file_id, extracted_content)
 
                 if summary_result.success:
                     metadata_store.update_processing_status(
@@ -872,6 +1141,17 @@ def process(
 
                     # Also embed if requested
                     if embed and embedder and vector_store:
+                        from gsift.search.permission_filter import (
+                            build_permission_metadata,
+                            compute_perm_hash,
+                        )
+                        _fdata2 = metadata_store.get_file_with_permissions(
+                            file.file_id
+                        )
+                        _perms2 = _fdata2.get("permissions", []) if _fdata2 else []
+                        perm_meta2 = build_permission_metadata(_perms2)
+                        new_perm_hash2 = compute_perm_hash(_perms2)
+
                         embed_result = embedder.embed_one(
                             file_id=file.file_id,
                             path=file.path or "",
@@ -882,12 +1162,17 @@ def process(
                             vector_store.add(
                                 file_id=file.file_id,
                                 embedding=embed_result.embedding,
-                                metadata={"path": file.path or "", "name": file.name},
+                                metadata={
+                                    "path": file.path or "",
+                                    "name": file.name,
+                                    **perm_meta2,
+                                },
                             )
                             metadata_store.update_embedding_status(
                                 file.file_id,
                                 embedding_status="completed",
                                 embedding_hash=embed_result.content_hash,
+                                perm_hash=new_perm_hash2,
                             )
                             stats["embedded"] += 1
                 else:
@@ -965,11 +1250,22 @@ def embed(
     file_id: Optional[str] = typer.Option(
         None, "--file-id", help="Embed specific file by ID"
     ),
+    migrate_permissions: bool = typer.Option(
+        False,
+        "--migrate-permissions",
+        help=(
+            "Backfill permission metadata for all already-embedded documents "
+            "without re-running the embedding model.  Run this once after "
+            "upgrading to M2.3 to enable the ChromaDB permission pre-filter."
+        ),
+    ),
 ) -> None:
     """Generate embeddings for summarized files.
 
     Embeds files that have summaries but haven't been embedded yet.
     Use --force to re-embed everything regardless of hash.
+    Use --migrate-permissions to backfill permission metadata on existing
+    embedded documents (required once after upgrading to M2.3).
     """
     import logging
 
@@ -990,7 +1286,7 @@ def embed(
             level=logging.INFO,
             format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         )
-    logger = logging.getLogger("gsift.embed")
+    logger = logging.getLogger(__name__)
 
     # Get profile config
     profile_config = config.profiles.get(profile_name)
@@ -1023,11 +1319,88 @@ def embed(
             metadata_store = SQLiteMetadataStore(db_path)
 
             embedder = EmbeddingService(profile_config.embedding)
-            vector_store = ChromaVectorStore(data_dir)
-            vector_store.initialize()
+            vector_store = ChromaVectorStore(
+                data_dir, model_slug=profile_config.embedding.model
+            )
+            from gsift.storage.vectors import ModelMismatchError
+            try:
+                vector_store.initialize()
+            except ModelMismatchError as e:
+                error = GsiftError(code="MODEL_MISMATCH", message=str(e))
+                typer.echo(format_error(error, json_output), err=True)
+                raise typer.Exit(code=1)
 
             # Validate dimensions before processing
             vector_store.validate_dimensions(embedder.dimensions)
+
+            from gsift.search.permission_filter import (
+                build_permission_metadata,
+                compute_perm_hash,
+            )
+
+            # ------------------------------------------------------------------
+            # --migrate-permissions: backfill permission metadata on embedded docs
+            # without re-running the embedding model.
+            # ------------------------------------------------------------------
+            if migrate_permissions:
+                embedded_files = metadata_store.get_embedded_files()
+                mig_stats = {"updated": 0, "skipped": 0, "failed": 0}
+
+                for mfile in embedded_files:
+                    if verbose:
+                        logger.info(f"Migrating permissions: {mfile.name}")
+                    try:
+                        perm_list = [
+                            {
+                                "type": p.type,
+                                "email_address": p.email_address,
+                                "domain": p.domain,
+                                "role": p.role,
+                            }
+                            for p in mfile.permissions
+                        ]
+                        perm_meta = build_permission_metadata(perm_list)
+                        new_perm_hash = compute_perm_hash(perm_list)
+
+                        # update_metadata merges into existing ChromaDB doc (no
+                        # re-embedding); no-op when doc is absent from the store.
+                        vector_store.update_metadata(mfile.file_id, perm_meta)
+
+                        metadata_store.update_embedding_status(
+                            mfile.file_id,
+                            perm_hash=new_perm_hash,
+                        )
+                        mig_stats["updated"] += 1
+                    except Exception as exc:
+                        mig_stats["failed"] += 1
+                        if verbose:
+                            logger.warning(
+                                f"Permission migration failed for {mfile.name}: {exc}"
+                            )
+
+                if json_output:
+                    typer.echo(json.dumps({
+                        "status": "success" if mig_stats["failed"] == 0 else "partial",
+                        "migrated": mig_stats["updated"],
+                        "failed": mig_stats["failed"],
+                    }, indent=2))
+                elif cron_mode:
+                    typer.echo(
+                        f"embed --migrate-permissions: "
+                        f"{mig_stats['updated']} migrated, "
+                        f"{mig_stats['failed']} errors"
+                    )
+                elif verbose:
+                    typer.echo(
+                        f"Permission migration complete: "
+                        f"{mig_stats['updated']} updated, "
+                        f"{mig_stats['failed']} failed"
+                    )
+                raise typer.Exit(code=0 if mig_stats["failed"] == 0 else 1)
+
+            # ------------------------------------------------------------------
+            # Normal embed path
+            # ------------------------------------------------------------------
 
             # Get files to embed
             file_ids = [file_id] if file_id else None
@@ -1053,10 +1426,29 @@ def embed(
                 if verbose:
                     logger.info(f"Embedding: {file.name}")
 
-                # Get existing hash from processing status (for change detection)
+                # Build permission metadata from eagerly loaded permissions.
+                perm_list = [
+                    {
+                        "type": p.type,
+                        "email_address": p.email_address,
+                        "domain": p.domain,
+                        "role": p.role,
+                    }
+                    for p in file.permissions
+                ]
+                perm_meta = build_permission_metadata(perm_list)
+                new_perm_hash = compute_perm_hash(perm_list)
+
+                # Get existing hashes from processing status for change detection.
                 existing_hash = None
+                existing_perm_hash = None
                 if not force and file.processing_status:
                     existing_hash = file.processing_status.embedding_hash
+                    existing_perm_hash = file.processing_status.perm_hash
+
+                # Permission change → force re-embed even if content is unchanged.
+                if new_perm_hash != existing_perm_hash:
+                    existing_hash = None
 
                 embed_result = embedder.embed_one(
                     file_id=file.file_id,
@@ -1070,17 +1462,30 @@ def embed(
                     vector_store.add(
                         file_id=file.file_id,
                         embedding=embed_result.embedding,
-                        metadata={"path": file.path or "", "name": file.name},
+                        metadata={
+                            "path": file.path or "",
+                            "name": file.name,
+                            **perm_meta,
+                        },
                     )
                     metadata_store.update_embedding_status(
                         file.file_id,
                         embedding_status="completed",
                         embedding_hash=embed_result.content_hash,
+                        perm_hash=new_perm_hash,
                     )
                     stats["embedded"] += 1
                     if verbose:
                         logger.info(f"Embedded: {file.name}")
                 elif embed_result.error and "unchanged" in embed_result.error.lower():
+                    # Content unchanged but permissions may have changed — update
+                    # metadata in ChromaDB and store the new perm_hash.
+                    if new_perm_hash != existing_perm_hash:
+                        vector_store.update_metadata(file.file_id, perm_meta)
+                        metadata_store.update_embedding_status(
+                            file.file_id,
+                            perm_hash=new_perm_hash,
+                        )
                     stats["skipped"] += 1
                     if verbose:
                         logger.info(f"Skipped (unchanged): {file.name}")
@@ -1128,6 +1533,149 @@ def embed(
 
     except Exception as e:
         error = GsiftError(code="EMBED_ERROR", message=f"Embedding failed: {e}")
+        typer.echo(format_error(error, json_output), err=True)
+        raise typer.Exit(code=1)
+
+
+@app.command("migrate-embeddings")
+def migrate_embeddings(
+    ctx: typer.Context,
+    to_model: str = typer.Option(
+        ..., "--to-model", help="Target embedding model slug (e.g. sentence-transformers/all-mpnet-base-v2)"
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview migration without making changes"
+    ),
+) -> None:
+    """Migrate embeddings to a different embedding model.
+
+    Creates a new ChromaDB collection with embeddings generated by the target
+    model, atomically swaps it as the active collection, and archives the old
+    one.  The old collection is never deleted — use 'gsift reset --vectors'
+    to clean archived collections when you no longer need them.
+
+    The system is never left without an active collection: if the process is
+    interrupted, the next run will auto-recover.
+
+    Examples:
+        gsift migrate-embeddings --to-model sentence-transformers/all-mpnet-base-v2
+        gsift migrate-embeddings --to-model sentence-transformers/all-mpnet-base-v2 --dry-run
+    """
+    import logging
+
+    from gsift.core.config import ensure_data_dir
+    from gsift.embedding import EmbeddingService
+    from gsift.core.config import EmbeddingConfig
+    from gsift.storage.metadata import SQLiteMetadataStore
+    from gsift.storage.vectors import migrate_collection
+
+    cli_ctx = get_ctx(ctx)
+    config = cli_ctx.get("config")
+    profile_name = cli_ctx.get("profile", "default")
+    verbose = cli_ctx.get("verbose", False)
+    json_output = cli_ctx.get("json_output", False)
+
+    if verbose:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
+
+    profile_config = config.profiles.get(profile_name)
+    if not profile_config:
+        error = GsiftError(
+            code="CONFIG_ERROR",
+            message=f"Profile '{profile_name}' not found",
+        )
+        typer.echo(format_error(error, json_output), err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        data_dir = ensure_data_dir(profile_name)
+        db_path = data_dir / "metadata.db"
+
+        if not db_path.exists():
+            error = GsiftError(
+                code="NO_INDEX",
+                message="No index found. Run 'gsift embed' first to build the initial index.",
+            )
+            typer.echo(format_error(error, json_output), err=True)
+            raise typer.Exit(code=1)
+
+        metadata_store = SQLiteMetadataStore(db_path)
+
+        # Build a new embedding config for the target model
+        target_config = EmbeddingConfig(
+            model=to_model,
+            batch_size=profile_config.embedding.batch_size,
+            device=profile_config.embedding.device,
+        )
+        embedder = EmbeddingService(target_config)
+
+        if not json_output and not dry_run:
+            typer.echo(f"Migrating embeddings to model: {to_model}")
+            typer.echo("This may take a while depending on corpus size...")
+
+        embedded_count = [0]
+        total_count = [0]
+
+        def _progress(embedded: int, total: int) -> None:
+            embedded_count[0] = embedded
+            total_count[0] = total
+            if not json_output and not dry_run:
+                typer.echo(f"\r  Embedded {embedded}/{total}...", nl=False)
+
+        result = migrate_collection(
+            data_dir=data_dir,
+            to_model_slug=to_model,
+            embedder=embedder,
+            metadata_store=metadata_store,
+            dry_run=dry_run,
+            progress_callback=_progress,
+        )
+
+        if not json_output and not dry_run and total_count[0] > 0:
+            typer.echo()  # newline after progress
+
+        if json_output:
+            typer.echo(json.dumps(result, indent=2))
+        elif result["status"] == "dry_run":
+            typer.echo(
+                f"[DRY RUN] Would migrate {result['files_to_migrate']} files "
+                f"from '{result.get('from_model', 'unknown')}' to '{result['to_model']}'"
+            )
+        elif result["status"] == "noop":
+            typer.echo(result["message"])
+        elif result["status"] == "recovered":
+            typer.echo(result["message"])
+        elif result["status"] == "success":
+            typer.echo(
+                f"Migration complete: {result['embedded']} embedded, "
+                f"{result['failed']} failed"
+            )
+            typer.echo(f"  Old collection archived as: {result['archived_collection']}")
+            typer.echo(f"  Active collection now uses: {result['to_model']}")
+            if result["failed"] > 0:
+                typer.echo(
+                    f"  Warning: {result['failed']} files failed to embed. "
+                    "Run 'gsift embed --retry-failed' after migration.",
+                    err=True,
+                )
+
+        raise typer.Exit(code=0 if result.get("failed", 0) == 0 else 1)
+
+    except typer.Exit:
+        raise
+
+    except RuntimeError as e:
+        error = GsiftError(code="MIGRATION_ERROR", message=str(e))
+        typer.echo(format_error(error, json_output), err=True)
+        raise typer.Exit(code=1)
+
+    except Exception as e:
+        error = GsiftError(
+            code="MIGRATION_ERROR", message=f"Migration failed: {e}"
+        )
         typer.echo(format_error(error, json_output), err=True)
         raise typer.Exit(code=1)
 
@@ -1933,8 +2481,8 @@ _LIST_MIME_TYPE_SHORTCUTS = {
 }
 
 
-@app.command()
-def list(
+@app.command(name="list")
+def list_files(
     ctx: typer.Context,
     folder: Optional[str] = typer.Option(
         None, "--folder", "-f", help="List files under folder path"
@@ -2306,8 +2854,16 @@ def search(
         db_path = data_dir / "metadata.db"
 
         metadata_store = SQLiteMetadataStore(db_path)
-        vector_store = ChromaVectorStore(data_dir)
-        vector_store.initialize()
+        from gsift.storage.vectors import ModelMismatchError
+        vector_store = ChromaVectorStore(
+            data_dir, model_slug=profile_config.embedding.model
+        )
+        try:
+            vector_store.initialize()
+        except ModelMismatchError as e:
+            error = GsiftError(code="MODEL_MISMATCH", message=str(e))
+            typer.echo(format_error(error, json_output), err=True)
+            raise typer.Exit(code=1)
 
         embedding_service = EmbeddingService(profile_config.embedding)
 
@@ -2466,8 +3022,20 @@ def auth_status(ctx: typer.Context) -> None:
 
 
 @auth_app.command()
-def login(ctx: typer.Context) -> None:
-    """Authenticate via OAuth (opens browser)."""
+def login(
+    ctx: typer.Context,
+    headless: bool = typer.Option(
+        False, "--headless", help="Print auth URL and ask for code (no browser)"
+    ),
+    copy_url: bool = typer.Option(
+        False, "--copy-url", help="Print auth URL and accept full callback URL (headless-friendly)"
+    ),
+) -> None:
+    """Authenticate via OAuth (opens browser).
+
+    For containerised or SSH environments use --copy-url: the auth URL is
+    printed, you open it in any browser, and paste the full redirect URL back.
+    """
     from gsift.auth import OAuthManager
 
     cli_ctx = get_ctx(ctx)
@@ -2499,7 +3067,7 @@ def login(ctx: typer.Context) -> None:
     oauth = OAuthManager(profile_name, client_secrets_path)
 
     try:
-        oauth.login()
+        oauth.login(headless=headless, copy_url=copy_url)
         identity = oauth.get_user_identity()
         email = identity.get("email") if identity else "unknown"
 
@@ -2529,7 +3097,15 @@ def login(ctx: typer.Context) -> None:
 
 
 @auth_app.command(name="login-index")
-def login_index(ctx: typer.Context) -> None:
+def login_index(
+    ctx: typer.Context,
+    headless: bool = typer.Option(
+        False, "--headless", help="Print auth URL and ask for code (no browser)"
+    ),
+    copy_url: bool = typer.Option(
+        False, "--copy-url", help="Print auth URL and accept full callback URL (headless-friendly)"
+    ),
+) -> None:
     """Authenticate for indexing (Drive access, opens browser).
 
     This is separate from 'gsift auth login' which authenticates for search.
@@ -2537,6 +3113,7 @@ def login_index(ctx: typer.Context) -> None:
 
     Examples:
         gsift auth login-index
+        gsift auth login-index --copy-url   # headless / container-friendly
         gsift auth login-index --profile work
     """
     from gsift.auth import OAuthManager
@@ -2571,10 +3148,10 @@ def login_index(ctx: typer.Context) -> None:
     oauth = OAuthManager(profile_name, client_secrets_path)
 
     try:
-        if not json_output:
+        if not json_output and not (headless or copy_url):
             typer.echo("Opening browser for Drive access authorization...")
 
-        creds = oauth.login_for_drive()
+        creds = oauth.login_for_drive(headless=headless, copy_url=copy_url)
 
         # Get the email from Drive API
         drive = DriveService(oauth_credentials=creds)
@@ -2605,6 +3182,56 @@ def login_index(ctx: typer.Context) -> None:
         error = GsiftError(code="AUTH_ERROR", message=f"Authentication failed: {e}")
         typer.echo(format_error(error, json_output), err=True)
         raise typer.Exit(code=1)
+
+
+@auth_app.command(name="generate-api-key")
+def generate_api_key(ctx: typer.Context) -> None:
+    """Generate a random API key and write it to config.yaml.
+
+    Prints the generated key to stdout so it can be captured for use in
+    clients, docker-compose .env files, etc.
+
+    Examples:
+        gsift auth generate-api-key
+        gsift --profile work auth generate-api-key
+    """
+    import secrets
+
+    from gsift.core.config import (
+        ProfileConfig,
+        get_config_file,
+        save_config,
+    )
+
+    cli_ctx = get_ctx(ctx)
+    profile_name = cli_ctx.get("profile", "default")
+    json_output = cli_ctx.get("json_output", False)
+    config = cli_ctx.get("config")
+
+    # Ensure the profile exists in config
+    if profile_name not in config.profiles:
+        config.profiles[profile_name] = ProfileConfig()
+
+    # Generate a URL-safe key (32 bytes → 64 hex chars)
+    api_key = secrets.token_hex(32)
+    config.profiles[profile_name].server.api_key = api_key
+
+    try:
+        save_config(config)
+    except OSError as e:
+        error = GsiftError(code="IO_ERROR", message=f"Failed to write config: {e}")
+        typer.echo(format_error(error, json_output), err=True)
+        raise typer.Exit(code=1)
+
+    if json_output:
+        typer.echo(json.dumps({"api_key": api_key, "profile": profile_name}))
+    else:
+        typer.echo(f"Generated API key (saved to {get_config_file()}):")
+        typer.echo(f"  {api_key}")
+        typer.echo()
+        typer.echo("Set this in your client or docker-compose .env as GSIFT_API_KEY.")
+
+    raise typer.Exit(code=0)
 
 
 @auth_app.command()
@@ -2666,6 +3293,9 @@ def serve(
     install: bool = typer.Option(False, "--install", help="Install as systemd user service"),
     uninstall: bool = typer.Option(False, "--uninstall", help="Remove systemd user service"),
     status: bool = typer.Option(False, "--status", help="Show service status"),
+    json_logs: bool = typer.Option(False, "--json-logs", help="Structured JSON log output (one object per line)"),
+    require_api_key: bool = typer.Option(False, "--require-api-key", help="Fail hard if api_key is not configured"),
+    generate_key: bool = typer.Option(False, "--generate-key", help="Generate and save a new API key, then exit"),
 ) -> None:
     """Start HTTP server for remote search access.
 
@@ -2687,6 +3317,34 @@ def serve(
     config = cli_ctx.get("config")
     profile_name = cli_ctx.get("profile", "default")
     json_output = cli_ctx.get("json_output", False)
+
+    # Handle --generate-key: generate a new API key, save it, and exit.
+    if generate_key:
+        import secrets
+
+        from gsift.core.config import ProfileConfig, get_config_file, save_config
+
+        if profile_name not in config.profiles:
+            config.profiles[profile_name] = ProfileConfig()
+
+        api_key = secrets.token_hex(32)
+        config.profiles[profile_name].server.api_key = api_key
+
+        try:
+            save_config(config)
+        except OSError as e:
+            error = GsiftError(code="IO_ERROR", message=f"Failed to write config: {e}")
+            typer.echo(format_error(error, json_output), err=True)
+            raise typer.Exit(code=1)
+
+        if json_output:
+            typer.echo(json.dumps({"api_key": api_key, "profile": profile_name}))
+        else:
+            typer.echo(f"Generated API key (saved to {get_config_file()}):")
+            typer.echo(f"  {api_key}")
+            typer.echo()
+            typer.echo("Set this in your client or docker-compose .env as GSIFT_API_KEY.")
+        raise typer.Exit(code=0)
 
     service_name = _get_service_name(profile_name)
     service_dir = Path.home() / ".config" / "systemd" / "user"
@@ -2787,57 +3445,99 @@ def serve(
         typer.echo(format_error(error, json_output), err=True)
         raise typer.Exit(code=1)
 
-    # SECURITY: Only bind to Tailscale interface
-    tailscale_ip = get_tailscale_ip()
-    if not tailscale_ip:
+    server_config = profile_config.server
+
+    # Fail hard if API key is required but not configured.
+    if require_api_key and not server_config.api_key:
         error = GsiftError(
-            code="NETWORK_ERROR",
-            message="Tailscale interface not found",
-            details={"hint": "Server only binds to Tailscale for security. Ensure Tailscale is connected."},
+            code="CONFIG_ERROR",
+            message="--require-api-key is set but api_key is not configured",
+            details={"hint": "Set server.api_key in config.yaml or use GSIFT_API_KEY env var"},
         )
         typer.echo(format_error(error, json_output), err=True)
         raise typer.Exit(code=1)
+
+    # Warn when running without authentication.
+    if not server_config.api_key:
+        typer.echo(
+            "WARNING: api_key is not configured; server accepts unauthenticated requests.",
+            err=True,
+        )
+    if not server_config.admin_api_key:
+        typer.echo(
+            "WARNING: admin_api_key is not configured; admin endpoints are inaccessible.",
+            err=True,
+        )
+
+    # Determine bind host
+    if server_config.require_tailscale:
+        bind_host = get_tailscale_ip()
+        if not bind_host:
+            error = GsiftError(
+                code="NETWORK_ERROR",
+                message="Tailscale interface not found",
+                details={"hint": "Server configured to require Tailscale. Ensure Tailscale is connected or set server.require_tailscale: false."},
+            )
+            typer.echo(format_error(error, json_output), err=True)
+            raise typer.Exit(code=1)
+    else:
+        bind_host = server_config.host
 
     # Get authenticated user email (for permission filtering)
     client_secrets_path = None
     if profile_config.oauth_client_secret:
         client_secrets_path = Path(profile_config.oauth_client_secret)
 
-    oauth = OAuthManager(profile_name, client_secrets_path)
-    if not oauth.is_authenticated:
-        error = GsiftError(
-            code="AUTH_REQUIRED",
-            message="Authentication required to run server",
-            details={"hint": "Run 'gsift auth login' first"},
-        )
-        typer.echo(format_error(error, json_output), err=True)
-        raise typer.Exit(code=1)
+    user_email = os.environ.get("GSIFT_USER_EMAIL")
 
-    user_email = oauth.get_user_email()
-    if not user_email:
-        error = GsiftError(
-            code="AUTH_ERROR",
-            message="Could not determine user email from credentials",
+    if user_email:
+        import logging as _logging
+        _logging.getLogger("gsift.cli").info(
+            "GSIFT_USER_EMAIL set, skipping OAuth, running as %s", user_email
         )
-        typer.echo(format_error(error, json_output), err=True)
-        raise typer.Exit(code=1)
+    else:
+        oauth = OAuthManager(profile_name, client_secrets_path)
+        if oauth.is_authenticated:
+            user_email = oauth.get_user_email()
+            if not user_email:
+                typer.echo(
+                    "WARNING: OAuth token present but could not determine user email. "
+                    "Set GSIFT_USER_EMAIL to enable permission filtering.",
+                    err=True,
+                )
+        else:
+            typer.echo(
+                "WARNING: No OAuth token and GSIFT_USER_EMAIL not set. "
+                "Server starting in degraded mode: search endpoints will return 503. "
+                "Set GSIFT_USER_EMAIL=user@example.com or run gsift auth login.",
+                err=True,
+            )
 
     # Create and run the app
     try:
         import uvicorn
 
+        if json_logs:
+            from gsift.core.log_config import configure_json_logging, UVICORN_JSON_LOG_CONFIG
+            configure_json_logging()
+
         server_app = create_app(profile_name=profile_name, user_email=user_email)
 
-        typer.echo(f"Starting gsift server...")
-        typer.echo(f"  Profile: {profile_name}")
-        typer.echo(f"  User: {user_email}")
-        typer.echo(f"  Binding to: http://{tailscale_ip}:{port}")
-        typer.echo()
-        typer.echo("Remote clients can connect with:")
-        typer.echo(f"  gsift --remote http://{tailscale_ip}:{port} search \"your query\"")
-        typer.echo()
+        if not json_logs:
+            typer.echo(f"Starting gsift server...")
+            typer.echo(f"  Profile: {profile_name}")
+            typer.echo(f"  User: {user_email}")
+            typer.echo(f"  Binding to: http://{bind_host}:{port}")
+            if server_config.api_key:
+                typer.echo(f"  Auth: API key required")
+            typer.echo()
+            typer.echo("API docs: http://{bind_host}:{port}/docs")
+            typer.echo()
 
-        uvicorn.run(server_app, host=tailscale_ip, port=port, log_level="info")
+        if json_logs:
+            uvicorn.run(server_app, host=bind_host, port=port, log_level="info", log_config=UVICORN_JSON_LOG_CONFIG)
+        else:
+            uvicorn.run(server_app, host=bind_host, port=port, log_level="info")
 
     except ImportError:
         error = GsiftError(
@@ -2852,6 +3552,308 @@ def serve(
         error = GsiftError(code="SERVER_ERROR", message=f"Server failed: {e}")
         typer.echo(format_error(error, json_output), err=True)
         raise typer.Exit(code=1)
+
+
+@app.command()
+def mcp(
+    ctx: typer.Context,
+    transport: str = typer.Option("stdio", "--transport", "-t", help="Transport: stdio or sse"),
+    port: int = typer.Option(8081, "--port", "-p", help="Port for SSE transport"),
+    host: str = typer.Option("127.0.0.1", "--host", help="Host for SSE transport"),
+) -> None:
+    """Start MCP server for AI agent integration.
+
+    Exposes gsift search as MCP tools: search_documents, get_document, list_sources.
+
+    Examples:
+        gsift mcp                          # Start stdio server (for Claude Desktop)
+        gsift mcp --transport sse          # Start SSE server on localhost:8081
+        gsift mcp -t sse --port 9000       # SSE on custom port
+        gsift --profile work mcp           # Use 'work' profile
+    """
+    cli_ctx = get_ctx(ctx)
+    config = cli_ctx.get("config")
+    profile_name = cli_ctx.get("profile", "default")
+    json_output = cli_ctx.get("json_output", False)
+
+    profile_config = config.profiles.get(profile_name)
+    if not profile_config:
+        error = GsiftError(
+            code="CONFIG_ERROR",
+            message=f"Profile '{profile_name}' not found",
+        )
+        typer.echo(format_error(error, json_output), err=True)
+        raise typer.Exit(code=1)
+
+    # Get user email for permission filtering (optional for MCP)
+    user_email = None
+    try:
+        from gsift.auth import OAuthManager
+        client_secrets_path = None
+        if profile_config.oauth_client_secret:
+            client_secrets_path = Path(profile_config.oauth_client_secret)
+        oauth = OAuthManager(profile_name, client_secrets_path)
+        if oauth.is_authenticated:
+            user_email = oauth.get_user_email()
+    except Exception:
+        pass
+
+    try:
+        from gsift.mcp import create_mcp_server
+
+        server = create_mcp_server(profile_name=profile_name, user_email=user_email)
+
+        if transport == "stdio":
+            import asyncio
+            from mcp.server.stdio import stdio_server
+
+            async def run_stdio():
+                async with stdio_server() as (read_stream, write_stream):
+                    await server.run(read_stream, write_stream, server.create_initialization_options())
+
+            asyncio.run(run_stdio())
+
+        elif transport == "sse":
+            import uvicorn
+            from mcp.server.sse import SseServerTransport
+            from starlette.applications import Starlette
+            from starlette.routing import Mount, Route
+
+            sse = SseServerTransport("/messages/")
+
+            async def handle_sse(request):
+                async with sse.connect_sse(request.scope, request.receive, request._send) as (read_stream, write_stream):
+                    await server.run(read_stream, write_stream, server.create_initialization_options())
+
+            starlette_app = Starlette(
+                routes=[
+                    Route("/sse", endpoint=handle_sse),
+                    Mount("/messages/", app=sse.handle_post_message),
+                ],
+            )
+
+            typer.echo(f"Starting gsift MCP server (SSE)...")
+            typer.echo(f"  Profile: {profile_name}")
+            if user_email:
+                typer.echo(f"  User: {user_email}")
+            typer.echo(f"  Endpoint: http://{host}:{port}/sse")
+            typer.echo()
+
+            uvicorn.run(starlette_app, host=host, port=port, log_level="info")
+
+        else:
+            error = GsiftError(
+                code="CONFIG_ERROR",
+                message=f"Unknown transport: {transport}. Use 'stdio' or 'sse'.",
+            )
+            typer.echo(format_error(error, json_output), err=True)
+            raise typer.Exit(code=1)
+
+    except ImportError as e:
+        error = GsiftError(
+            code="MISSING_DEPENDENCY",
+            message="MCP dependencies not installed",
+            details={"hint": "Install with: pip install gsift[mcp]", "error": str(e)},
+        )
+        typer.echo(format_error(error, json_output), err=True)
+        raise typer.Exit(code=1)
+
+    except Exception as e:
+        error = GsiftError(code="MCP_ERROR", message=f"MCP server failed: {e}")
+        typer.echo(format_error(error, json_output), err=True)
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def upload(
+    ctx: typer.Context,
+    files: list[Path] = typer.Argument(..., help="File(s) to upload and index"),
+    process_now: bool = typer.Option(
+        True, "--process/--no-process", help="Process through extraction pipeline immediately"
+    ),
+    do_embed: bool = typer.Option(
+        True, "--embed/--no-embed", help="Generate embeddings after processing"
+    ),
+) -> None:
+    """Upload local files for indexing and search.
+
+    Uploads files into the gsift index, processes them through the
+    extraction → summarization → embedding pipeline, making them
+    searchable alongside Google Drive documents.
+
+    Examples:
+        gsift upload report.pdf
+        gsift upload doc1.pdf doc2.docx notes.txt
+        gsift upload --no-process report.pdf    # Index only, process later
+    """
+    import hashlib
+    import mimetypes
+    import uuid
+    from datetime import datetime
+
+    from gsift.core.config import ensure_data_dir
+    from gsift.extraction import SUPPORTED_MIME_TYPES, LocalExtractor
+    from gsift.extraction.summarizer import create_summarizer
+    from gsift.storage.metadata import SQLiteMetadataStore
+
+    cli_ctx = get_ctx(ctx)
+    config = cli_ctx.get("config")
+    profile_name = cli_ctx.get("profile", "default")
+    json_output = cli_ctx.get("json_output", False)
+    cron_mode = cli_ctx.get("cron", False)
+
+    profile_config = config.profiles.get(profile_name)
+    if not profile_config:
+        error = GsiftError(
+            code="CONFIG_ERROR",
+            message=f"Profile '{profile_name}' not found",
+        )
+        typer.echo(format_error(error, json_output), err=True)
+        raise typer.Exit(code=1)
+
+    data_dir = ensure_data_dir(profile_name)
+    uploads_dir = data_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    db_path = data_dir / "metadata.db"
+    metadata_store = SQLiteMetadataStore(db_path)
+    metadata_store.initialize()
+
+    stats = {"uploaded": 0, "extracted": 0, "summarized": 0, "embedded": 0, "failed": 0}
+    results = []
+
+    extractor = LocalExtractor() if process_now else None
+    summarizer = create_summarizer(profile_config.llm) if process_now else None
+
+    embedder = None
+    vector_store = None
+    if do_embed and process_now:
+        from gsift.embedding import EmbeddingService
+        from gsift.storage.vectors import ChromaVectorStore, ModelMismatchError
+
+        embedder = EmbeddingService(profile_config.embedding)
+        vector_store = ChromaVectorStore(
+            data_dir, model_slug=profile_config.embedding.model
+        )
+        try:
+            vector_store.initialize()
+        except ModelMismatchError as e:
+            err = GsiftError(code="MODEL_MISMATCH", message=str(e))
+            typer.echo(format_error(err, json_output), err=True)
+            raise typer.Exit(code=1)
+        vector_store.validate_dimensions(embedder.dimensions)
+
+    for file_path in files:
+        if not file_path.exists():
+            if not json_output:
+                typer.echo(f"File not found: {file_path}", err=True)
+            stats["failed"] += 1
+            continue
+
+        content_type, _ = mimetypes.guess_type(str(file_path))
+        if not content_type:
+            content_type = "application/octet-stream"
+
+        if content_type not in SUPPORTED_MIME_TYPES:
+            if not json_output:
+                typer.echo(f"Unsupported file type ({content_type}): {file_path}", err=True)
+            stats["failed"] += 1
+            continue
+
+        file_id = str(uuid.uuid4())
+        safe_name = file_path.name
+        dest = uploads_dir / f"{file_id}_{safe_name}"
+
+        content_bytes = file_path.read_bytes()
+        dest.write_bytes(content_bytes)
+
+        md5 = hashlib.md5(content_bytes).hexdigest()
+        now = datetime.utcnow()
+
+        metadata_store.upsert_file(file_id, {
+            "name": safe_name,
+            "mime_type": content_type,
+            "path": f"/uploads/{safe_name}",
+            "parent_id": None,
+            "drive_id": None,
+            "size_bytes": len(content_bytes),
+            "created_time": now,
+            "modified_time": now,
+            "md5_checksum": md5,
+            "web_view_link": None,
+            "indexed_at": now,
+            "source": "upload",
+        })
+
+        metadata_store.update_processing_status(file_id, extraction_status="pending")
+        stats["uploaded"] += 1
+
+        file_result = {"file_id": file_id, "name": safe_name, "status": "indexed"}
+
+        if process_now and extractor and extractor.can_extract(content_type):
+            extraction = extractor.extract(file_id, content_type, dest)
+            if extraction.success:
+                metadata_store.update_processing_status(
+                    file_id, extraction_status="completed", summary_status="pending",
+                )
+                stats["extracted"] += 1
+
+                if summarizer:
+                    summary_result = summarizer.summarize(file_id, extraction.content)
+                    if summary_result.success:
+                        metadata_store.update_processing_status(
+                            file_id, summary_status="completed", summary=summary_result.summary,
+                        )
+                        stats["summarized"] += 1
+                        file_result["summary"] = "completed"
+
+                        if embedder and vector_store:
+                            embed_result = embedder.embed_one(
+                                file_id=file_id,
+                                path=f"/uploads/{safe_name}",
+                                name=safe_name,
+                                summary=summary_result.summary,
+                            )
+                            if embed_result.success:
+                                vector_store.add(
+                                    file_id=file_id,
+                                    embedding=embed_result.embedding,
+                                    metadata={"path": f"/uploads/{safe_name}", "name": safe_name},
+                                )
+                                metadata_store.update_embedding_status(
+                                    file_id, embedding_status="completed", embedding_hash=embed_result.content_hash,
+                                )
+                                stats["embedded"] += 1
+                                file_result["embedding"] = "completed"
+                            else:
+                                metadata_store.update_embedding_status(
+                                    file_id, embedding_status="failed", embedding_error=embed_result.error,
+                                )
+                    else:
+                        metadata_store.update_processing_status(
+                            file_id, summary_status="failed", summary_error=summary_result.error,
+                        )
+            else:
+                metadata_store.update_processing_status(
+                    file_id, extraction_status="failed", extraction_error=extraction.error,
+                )
+                stats["failed"] += 1
+
+        if not json_output and not cron_mode:
+            typer.echo(f"Uploaded: {safe_name} ({file_id})")
+
+        results.append(file_result)
+
+    if json_output:
+        typer.echo(json.dumps({"files": results, "stats": stats}))
+    elif cron_mode:
+        typer.echo(f"upload: {stats['uploaded']} files, {stats['failed']} errors")
+    else:
+        typer.echo(
+            f"\nDone: {stats['uploaded']} uploaded, {stats['extracted']} extracted, "
+            f"{stats['summarized']} summarized, {stats['embedded']} embedded, "
+            f"{stats['failed']} failed"
+        )
 
 
 def cli() -> None:

@@ -4,80 +4,110 @@ Semantic search for Google Drive. Index your Drive files, extract text, generate
 
 ## Features
 
-- **Incremental indexing** - Change token-based sync, only fetches what's new
-- **Multi-format extraction** - Documents (Docling), audio/video (Whisper), images (vision LLM)
-- **LLM summarization** - Automatic summaries via litellm or Claude CLI
-- **Vector search** - ChromaDB with sentence-transformers embeddings
-- **Permission-aware** - Respects Drive sharing permissions in search results
-- **Server mode** - HTTP API with Tailscale-only binding for security
-- **Lightweight client** - Bash client using curl/jq for remote access
-- **Profile support** - Multiple configurations for different Drive accounts
-- **Cron-friendly** - One-line output mode for scheduled syncs
+- **Incremental indexing** — Change-token sync; only fetches what's new
+- **Multi-format extraction** — Documents (Docling), audio/video (Whisper), images (vision LLM)
+- **LLM summarization** — Automatic summaries via litellm or Claude CLI
+- **Vector search** — ChromaDB with sentence-transformers embeddings
+- **Permission-aware** — Respects Drive sharing permissions in search results
+- **HTTP server** — FastAPI server with Bearer token auth and CORS lockdown
+- **Docker-ready** — Multi-stage image; `docker-compose up` works out of the box
+- **MCP server** — Expose search as MCP tools for AI agent integration
+- **Profile support** — Multiple configurations for different Drive accounts
+- **Cron-friendly** — One-line output mode for scheduled syncs
+
+## Quick Start (interactive)
+
+```bash
+pip install gsift[server]
+
+# Interactive wizard: sets up config.yaml, copies credentials, generates API key
+gsift init
+
+# Authenticate with Google
+gsift auth login          # OAuth for search (user identity)
+gsift auth login-index    # OAuth for Drive indexing
+
+# Build index
+gsift index               # Crawl Drive
+gsift process             # Extract text
+gsift embed               # Generate embeddings
+
+# Search locally
+gsift search "quarterly report"
+
+# Start HTTP server (requires API key)
+gsift serve
+```
+
+> **Headless / SSH?** Use `--copy-url` to authenticate without a browser:
+> ```bash
+> gsift auth login --copy-url       # prints URL, paste full callback URL back
+> gsift auth login-index --copy-url
+> ```
+
+## Examples
+
+Ready-to-run examples are in the [`examples/`](examples/) directory:
+
+| Example | Description |
+|---------|-------------|
+| [`examples/mcp/`](examples/mcp/) | MCP config snippets for Claude Desktop, Cursor, and Windsurf |
+| [`examples/python_sdk/`](examples/python_sdk/) | Query the HTTP API directly from Python |
+| [`examples/agent_integration/`](examples/agent_integration/) | Claude and OpenAI agents with gsift as a tool |
+
+## Docker Quick Start
+
+```bash
+# 1. Copy your client_secret.json to ./config/
+mkdir config
+cp ~/Downloads/client_secret.json config/
+
+# 2. Create a minimal config.yaml
+cat > config/config.yaml <<'EOF'
+default_profile: default
+profiles:
+  default:
+    oauth_client_secret: /config/client_secret.json
+    index:
+      paths:
+        - path: "root"
+EOF
+
+# 3. Set secrets
+cp .env.example .env
+# Edit .env: set GSIFT_API_KEY and GSIFT_ADMIN_API_KEY
+
+# 4. Build and start
+docker compose build
+docker compose up -d
+
+# 5. Authenticate (headless — container has no browser)
+docker compose exec gsift gsift auth login --copy-url
+docker compose exec gsift gsift auth login-index --copy-url
+
+# 6. Build index
+docker compose exec gsift gsift index
+docker compose exec gsift gsift process
+docker compose exec gsift gsift embed
+```
 
 ## Installation
 
 ```bash
 pip install gsift
 
-# Optional: GPU support, OCR, RAW images, server
+# Optional extras
 pip install gsift[ocr]      # EasyOCR for scanned documents
 pip install gsift[raw]      # RAW photo format support
 pip install gsift[server]   # FastAPI server
+pip install gsift[mcp]      # MCP server for AI agent integration
 pip install gsift[client]   # httpx client library
-```
-
-### Remote client only
-
-Install on any machine with curl + jq:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/mjfork/gsift/master/scripts/install-client.sh | bash
-```
-
-This installs `gsift-client` and `gsearch` commands to `~/.local/bin/`.
-
-## Quick Start
-
-### 1. Create config
-
-```bash
-mkdir -p ~/.config/gsift
-cat > ~/.config/gsift/config.yaml << 'EOF'
-default_profile: default
-profiles:
-  default:
-    oauth_client_secret: ~/.config/gsift/client_secret.json
-    index:
-      paths:
-        - path: "root"  # My Drive root, or use folder ID/URL
-EOF
-```
-
-### 2. Authenticate
-
-```bash
-gsift auth login        # Opens browser for OAuth
-```
-
-### 3. Build index
-
-```bash
-gsift index             # Crawl Drive and build file index
-gsift process           # Extract text from files
-gsift embed             # Generate embeddings
-```
-
-### 4. Search
-
-```bash
-gsift search "quarterly report"
-gsift search "budget" --folder "/Finance"
-gsift search "contracts" --type pdf --limit 10
 ```
 
 ## Configuration
 
-Config file: `~/.config/gsift/config.yaml`
+Config file: `~/.config/gsift/config.yaml`  
+(or the path in `GSIFT_CONFIG_FILE` — useful for Docker volume mounts)
 
 ```yaml
 # Require explicit --profile flag (default: false)
@@ -120,81 +150,185 @@ profiles:
       vision:
         provider: litellm
         model: claude-sonnet-4-20250514
+
+    # Server
+    server:
+      api_key: "your-api-key-here"        # Bearer token for /search and other routes
+      admin_api_key: "your-admin-key"     # Bearer token for /admin/* routes
+      host: "127.0.0.1"                   # Bind address (0.0.0.0 = all interfaces)
+      cors_origins:
+        - "http://localhost"
+        - "http://127.0.0.1"
+```
+
+### Environment Variables
+
+All secrets can be injected without writing them to `config.yaml`:
+
+| Variable | Maps to | Notes |
+|----------|---------|-------|
+| `GSIFT_API_KEY` | `server.api_key` | Required for authenticated deployments |
+| `GSIFT_ADMIN_API_KEY` | `server.admin_api_key` | Required for admin endpoints |
+| `GSIFT_CONFIG_FILE` | config file path | Default: `~/.config/gsift/config.yaml` |
+| `GSIFT_DATA_DIR` | data directory base | Default: `~/.local/share/gsift` |
+| `GSIFT_CORS_ORIGINS` | `server.cors_origins` | Comma-separated list |
+| `GSIFT_EMBEDDING_MODEL` | `embedding.model` | Override model without editing config |
+
+### API Key Setup
+
+```bash
+# Generate a key and write it to config.yaml automatically
+gsift auth generate-api-key
+
+# Or via serve command (generates key then exits — useful in bootstrap scripts)
+gsift serve --generate-key
+
+# Require an API key at startup (hard fails if none configured — for production)
+gsift serve --require-api-key
 ```
 
 ## Commands
 
+### Setup
+
+```bash
+gsift init                          # Interactive wizard (recommended for new users)
+```
+
 ### Indexing
 
 ```bash
-gsift index                    # Incremental sync (uses change token)
-gsift index --full             # Full re-index from scratch
-gsift index --dry-run          # Preview changes without modifying
-gsift index --resume           # Resume interrupted full crawl
+gsift index                         # Incremental sync (uses change token)
+gsift index --full                  # Full re-index from scratch
+gsift index --dry-run               # Preview changes without modifying
+gsift index --resume                # Resume interrupted full crawl
 ```
 
 ### Processing
 
 ```bash
-gsift process                  # Extract text from pending files
-gsift process --retry-failed   # Retry previously failed extractions
+gsift process                       # Extract text from pending files
+gsift process --retry-failed        # Retry previously failed extractions
 ```
 
 ### Embedding
 
 ```bash
-gsift embed                    # Generate embeddings for processed files
-gsift embed --retry-failed     # Retry previously failed embeddings
+gsift embed                         # Generate embeddings for processed files
+gsift embed --retry-failed          # Retry previously failed embeddings
 ```
 
 ### Search
 
 ```bash
-gsift search "query"                      # Basic search
-gsift search "query" --limit 50           # More results
-gsift search "query" --folder "/Projects" # Limit to folder
-gsift search "query" --type pdf           # Filter by type
-gsift search "query" --summary            # Include summaries
-gsift search "query" --json               # JSON output
-```
-
-### Status & Info
-
-```bash
-gsift status                   # Index statistics
-gsift doctor                   # Health check
-gsift info <file_id>           # Details for specific file
-gsift list                     # List indexed files
-gsift list --folder "/path"    # List files in folder
+gsift search "query"                        # Basic search
+gsift search "query" --limit 50             # More results
+gsift search "query" --folder "/Projects"   # Limit to folder
+gsift search "query" --type pdf             # Filter by type
+gsift search "query" --summary              # Include summaries
+gsift search "query" --json                 # JSON output
 ```
 
 ### Authentication
 
 ```bash
-gsift auth login               # OAuth for search (user identity)
-gsift auth login-index         # OAuth for indexing (Drive access)
-gsift auth logout              # Remove stored credentials
+gsift auth                          # Show current auth status
+gsift auth login                    # OAuth for search (opens browser)
+gsift auth login --copy-url         # OAuth for search (headless / SSH)
+gsift auth login-index              # OAuth for indexing (opens browser)
+gsift auth login-index --copy-url   # OAuth for indexing (headless / SSH)
+gsift auth generate-api-key         # Generate and save a server API key
+gsift auth logout                   # Remove stored credentials
 ```
 
 ### Server
 
 ```bash
-gsift serve                    # Start HTTP server (Tailscale only)
-gsift serve --port 9000        # Custom port
-gsift serve --install          # Install as systemd user service
-gsift serve --uninstall        # Remove systemd service
+gsift serve                         # Start HTTP server on localhost:8080
+gsift serve --port 9000             # Custom port
+gsift serve --require-api-key       # Hard fail if no API key configured
+gsift serve --generate-key          # Generate a new API key, save, and exit
+gsift serve --json-logs             # Structured JSON log output
+gsift serve --install               # Install as systemd user service
+gsift serve --uninstall             # Remove systemd service
+gsift serve --status                # Show service status
+```
+
+### MCP Server
+
+```bash
+gsift mcp                           # Start MCP stdio server (for Claude Desktop)
+gsift mcp --transport sse           # SSE transport on localhost:8081
+gsift mcp -t sse --port 9000        # SSE on custom port
+```
+
+Add to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "gsift": {
+      "command": "gsift",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}
+```
+
+The MCP server exposes: `search_documents`, `get_document`, `list_sources`.
+
+### Status & Info
+
+```bash
+gsift status                        # Index statistics
+gsift doctor                        # Health check
+gsift info <file_id>                # Details for specific file
+gsift list                          # List indexed files
+gsift list --folder "/path"         # List files in folder
+```
+
+### Global Flags
+
+```bash
+gsift --profile work ...            # Use specific profile
+gsift --json ...                    # JSON output
+gsift --verbose ...                 # Debug logging
+gsift --cron ...                    # Cron mode (one-line output)
+gsift --remote http://... ...       # Use remote server
+gsift --version                     # Show version
 ```
 
 ## Server API
 
-The server binds only to Tailscale IP (100.x.x.x) for security.
+Interactive API documentation is available at `http://localhost:8080/docs` when the server is running.
+
+### Authentication
+
+All endpoints (except `/health`) require a Bearer token:
+
+```bash
+curl -H "Authorization: Bearer $GSIFT_API_KEY" http://localhost:8080/search?q=budget
+```
 
 ### Endpoints
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/health` | Health check |
-| GET | `/search` | Search files |
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| `GET` | `/health` | none | Health check; `{"status":"ok"}` or `{"status":"degraded","error":"..."}` |
+| `GET` | `/search` | api_key | Search files by natural language query |
+| `POST` | `/search` | api_key | Search with JSON body |
+| `GET` | `/documents/{file_id}` | api_key | Get metadata and summary for a file |
+| `GET` | `/documents/{file_id}/status` | api_key | Poll upload processing status |
+| `GET` | `/sources` | api_key | List indexed sources with counts |
+| `GET` | `/stats` | api_key | Full index statistics |
+| `POST` | `/upload` | api_key | Upload a file for indexing (returns 202 immediately) |
+| `GET` | `/admin/status` | admin_api_key | Full pipeline status with uptime, DB size, model |
+| `GET` | `/admin/pipeline` | admin_api_key | Per-stage file counts |
+| `GET` | `/admin/errors` | admin_api_key | Last 50 failed files with error messages |
+| `POST` | `/admin/reindex` | admin_api_key | Trigger incremental sync (background job) |
+| `GET` | `/admin/jobs/{job_id}` | admin_api_key | Poll a background job |
+| `DELETE` | `/admin/errors/{file_id}` | admin_api_key | Re-queue a failed file |
 
 ### Search Parameters
 
@@ -205,16 +339,34 @@ GET /search?q=query&limit=25&offset=0&folder=/path&type=pdf&include_summary=true
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
 | `q` | string | required | Search query |
-| `limit` | int | 25 | Max results (1-100) |
+| `limit` | int | 25 | Max results (1–100) |
 | `offset` | int | 0 | Skip N results |
-| `folder` | string | null | Limit to folder path |
-| `type` | string | null | Filter by type |
-| `include_summary` | bool | false | Include summaries |
+| `folder` | string | — | Limit to folder path |
+| `type` | string | — | Filter by MIME type / extension |
+| `include_summary` | bool | false | Include LLM summaries in results |
 
-### Example
+### Examples
 
 ```bash
-curl "http://100.x.x.x:8080/search?q=budget+report&limit=10"
+# Search
+curl -H "Authorization: Bearer $GSIFT_API_KEY" \
+  "http://localhost:8080/search?q=budget+report&limit=10"
+
+# Admin: check pipeline status
+curl -H "Authorization: Bearer $GSIFT_ADMIN_API_KEY" \
+  http://localhost:8080/admin/status
+
+# Admin: trigger reindex and poll result
+JOB=$(curl -s -X POST -H "Authorization: Bearer $GSIFT_ADMIN_API_KEY" \
+  http://localhost:8080/admin/reindex | jq -r .job_id)
+curl -H "Authorization: Bearer $GSIFT_ADMIN_API_KEY" \
+  "http://localhost:8080/admin/jobs/$JOB"
+
+# Upload a file (processing is async; poll /documents/{id}/status)
+FILE_ID=$(curl -s -X POST -H "Authorization: Bearer $GSIFT_API_KEY" \
+  -F "file=@report.pdf" http://localhost:8080/upload | jq -r .file_id)
+curl -H "Authorization: Bearer $GSIFT_API_KEY" \
+  "http://localhost:8080/documents/$FILE_ID/status"
 ```
 
 ## Remote Client
@@ -223,7 +375,8 @@ After installing with the curl installer:
 
 ```bash
 # Set server URL
-export GSIFT_SERVER="http://100.x.x.x:8080"
+export GSIFT_SERVER="http://localhost:8080"
+export GSIFT_API_KEY="your-api-key-here"
 
 # Search
 gsift-client "quarterly report"
@@ -243,13 +396,11 @@ gsift-client --json "invoices" | jq '.results[].name'
 └── service-account.json     # Service account (if used)
 
 ~/.local/share/gsift/<profile>/
-├── metadata.db              # SQLite file index
+├── metadata.db              # SQLite file index + job history
 ├── chroma/                  # Vector embeddings
-├── tokens/
-│   ├── search_token.json    # OAuth token for search
-│   └── index_token.json     # OAuth token for indexing
-├── change_token.json        # Drive incremental sync token
-└── checkpoint.json          # Crawl resume state
+├── uploads/                 # Files uploaded via /upload
+├── oauth_token.json         # OAuth token for search identity
+└── oauth_drive_token.json   # OAuth token for Drive indexing
 ```
 
 ## Scheduled Sync
@@ -274,7 +425,8 @@ The `--cron` flag produces one-line summaries without progress bars.
                            ▼                   ▼                   ▼
                     ┌─────────────────────────────────────────────────────┐
                     │                    metadata.db                       │
-                    │  files, extracted_text, summaries, permissions       │
+                    │  files, extracted_text, summaries, permissions,      │
+                    │  processing_status, jobs                             │
                     └─────────────────────────────────────────────────────┘
                                               │
                     ┌─────────────────────────┴─────────────────────────┐
@@ -291,10 +443,10 @@ The `--cron` flag produces one-line summaries without progress bars.
 
 ### Pipeline
 
-1. **Index** - Crawls Drive, stores file metadata in SQLite
-2. **Process** - Downloads files, extracts text (Docling for docs, Whisper for audio/video, vision LLM for images), generates summaries
-3. **Embed** - Creates vector embeddings with sentence-transformers, stores in ChromaDB
-4. **Search** - Encodes query, finds similar vectors, filters by permissions, returns results
+1. **Index** — Crawls Drive, stores file metadata in SQLite
+2. **Process** — Downloads files, extracts text (Docling for docs, Whisper for audio/video, vision LLM for images), generates summaries
+3. **Embed** — Creates vector embeddings with sentence-transformers, stores in ChromaDB
+4. **Search** — Encodes query, finds similar vectors, filters by permissions, returns results
 
 ### Supported File Types
 
@@ -305,17 +457,6 @@ The `--cron` flag produces one-line summaries without progress bars.
 | Images | JPEG, PNG, GIF, WebP, HEIC, RAW (with `[raw]` extra) |
 | Audio | MP3, WAV, M4A, OGG, FLAC |
 | Video | MP4, MOV, AVI, MKV, WebM |
-
-## Global Flags
-
-```bash
-gsift --profile work ...       # Use specific profile
-gsift --json ...               # JSON output
-gsift --verbose ...            # Debug logging
-gsift --cron ...               # Cron mode (one-line output)
-gsift --remote http://... ...  # Use remote server
-gsift --version                # Show version
-```
 
 ## Development
 
