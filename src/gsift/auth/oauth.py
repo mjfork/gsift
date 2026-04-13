@@ -77,11 +77,13 @@ class OAuthManager:
 
         return None
 
-    def login(self, headless: bool = False) -> Credentials:
+    def login(self, headless: bool = False, copy_url: bool = False) -> Credentials:
         """Initiate OAuth login flow via browser.
 
         Args:
             headless: If True, use console-based flow (prints URL, asks for code).
+            copy_url: If True (implies headless), accept the full callback URL
+                      instead of just the authorization code.
 
         Returns:
             Valid credentials after successful authentication.
@@ -106,8 +108,8 @@ class OAuthManager:
             scopes=OAUTH_SCOPES,
         )
 
-        if headless:
-            self._credentials = self._run_manual_flow(flow)
+        if headless or copy_url:
+            self._credentials = self._run_manual_flow(flow, copy_url=copy_url)
         else:
             try:
                 self._credentials = flow.run_local_server(
@@ -214,17 +216,24 @@ class OAuthManager:
 
         return None
 
-    def _run_manual_flow(self, flow: InstalledAppFlow) -> Credentials:
+    def _run_manual_flow(self, flow: InstalledAppFlow, copy_url: bool = False) -> Credentials:
         """Run manual OAuth flow for headless environments.
 
-        Prints authorization URL and prompts user to enter the code.
+        Prints authorization URL and prompts user to enter the code or full
+        callback URL (when copy_url=True).
 
         Args:
             flow: Configured InstalledAppFlow instance.
+            copy_url: If True, accept the full callback URL and extract the
+                      authorization code automatically.  Useful for
+                      containerised / SSH environments where the redirect
+                      address is not reachable.
 
         Returns:
             Credentials after successful authorization.
         """
+        from urllib.parse import parse_qs, urlparse
+
         # Use loopback redirect for manual flow
         redirect_uri = "http://localhost"
         flow.redirect_uri = redirect_uri
@@ -237,22 +246,38 @@ class OAuthManager:
 
         print("\nPlease visit this URL to authorize access:")
         print(f"\n  {auth_url}\n")
-        print("After authorization, you will be redirected to a page that may show an error.")
-        print("Copy the 'code' parameter from the URL and paste it below.")
-        print("(The URL will look like: http://localhost/?code=XXXX&scope=...)\n")
 
-        code = input("Enter the authorization code: ").strip()
+        if copy_url:
+            print("After authorizing, copy the FULL URL from your browser's address bar")
+            print("(even if the page shows an error) and paste it below.\n")
+            raw = input("Paste the full callback URL: ").strip()
+            parsed = urlparse(raw)
+            params = parse_qs(parsed.query)
+            codes = params.get("code")
+            if not codes:
+                raise ValueError(
+                    "No 'code' parameter found in the pasted URL. "
+                    "Make sure you copied the complete URL from the address bar."
+                )
+            code = codes[0]
+        else:
+            print("After authorization, you will be redirected to a page that may show an error.")
+            print("Copy the 'code' parameter from the URL and paste it below.")
+            print("(The URL will look like: http://localhost/?code=XXXX&scope=...)\n")
+            code = input("Enter the authorization code: ").strip()
 
         # Exchange code for credentials
         flow.fetch_token(code=code)
         return flow.credentials
 
-    def login_for_drive(self, headless: bool = False) -> Credentials:
+    def login_for_drive(self, headless: bool = False, copy_url: bool = False) -> Credentials:
         """Initiate OAuth login flow with Drive scope for indexing.
 
         Args:
             headless: If True, use console-based flow (prints URL, asks for code).
                      If False, tries browser first, falls back to console.
+            copy_url: If True (implies headless), accept the full callback URL
+                      instead of just the authorization code.
 
         Returns:
             Valid credentials with drive.readonly scope.
@@ -277,9 +302,8 @@ class OAuthManager:
             scopes=OAUTH_DRIVE_SCOPES,
         )
 
-        if headless:
-            # Manual flow for headless environments
-            creds = self._run_manual_flow(flow)
+        if headless or copy_url:
+            creds = self._run_manual_flow(flow, copy_url=copy_url)
         else:
             # Try browser-based flow, fall back to manual
             try:

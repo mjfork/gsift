@@ -51,6 +51,7 @@ FILE_FIELDS = ",".join([
     "webViewLink",
     "md5Checksum",
     "driveId",
+    "shortcutDetails(targetId,targetMimeType)",
     "permissions(id,type,role,emailAddress,domain,displayName,"
     "expirationTime,deleted,permissionDetails(permissionType,role,inherited,inheritedFrom))",
 ])
@@ -148,6 +149,9 @@ class DriveIndexer:
         self.on_file = on_file
         self.verbose = verbose
         self._stats = CrawlStats()
+        # Tracks shortcut target IDs resolved during a crawl to prevent cycles
+        # and duplicate API calls when multiple shortcuts point to the same target.
+        self._visited_shortcut_targets: set[str] = set()
 
     def _resolve_permissions(self, file_item: dict) -> list[dict]:
         """Get permissions for a file, fetching separately if needed.
@@ -215,6 +219,36 @@ class DriveIndexer:
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
+    def _fetch_file_metadata(self, file_id: str) -> dict:
+        """Fetch full metadata for a single file by ID.
+
+        Used when resolving shortcut targets — the shortcut only carries the
+        target's ID and MIME type, so we must do a separate get() call to
+        retrieve the rest of the metadata (name, size, permissions, etc.).
+
+        Args:
+            file_id: Google Drive file ID.
+
+        Returns:
+            File metadata dict (same shape as files.list() entries).
+        """
+        return (
+            self.drive.service.files()
+            .get(
+                fileId=file_id,
+                supportsAllDrives=True,
+                fields=FILE_FIELDS,
+            )
+            .execute()
+        )
+
+    @retry(
+        retry=retry_if_exception(is_retryable_error),
+        wait=wait_random_exponential(multiplier=1, min=1, max=60),
+        stop=stop_after_attempt(6),
+        before_sleep=before_sleep_log(logger, logging.WARNING),
+        reraise=True,
+    )
     def _list_files(
         self,
         folder_id: str,
@@ -262,6 +296,42 @@ class DriveIndexer:
                 .execute()
             )
 
+    def _store_file_item(self, file_item: dict, parent_path: str) -> None:
+        """Invoke on_file callback and persist metadata for a single file.
+
+        Used for shortcut-resolved target files where we have fresh metadata
+        but no enclosing folder loop to compute the path.
+
+        Args:
+            file_item: File metadata dict (same shape as files.list() entries).
+            parent_path: Path of the containing folder, e.g. ``"/My Drive/Docs/"``.
+        """
+        file_path = f"{parent_path}{file_item.get('name', file_item['id'])}"
+        file_item["_path"] = file_path
+
+        if self.on_file:
+            self.on_file(file_item)
+
+        if self.metadata_store:
+            self.metadata_store.upsert_file_with_permissions(
+                file_id=file_item["id"],
+                metadata={
+                    "name": file_item.get("name", ""),
+                    "mime_type": file_item.get("mimeType", ""),
+                    "path": file_path,
+                    "parent_id": (file_item.get("parents") or [None])[0],
+                    "drive_id": file_item.get("driveId"),
+                    "size_bytes": (
+                        int(file_item["size"]) if file_item.get("size") else None
+                    ),
+                    "created_time": _parse_datetime(file_item.get("createdTime")),
+                    "modified_time": _parse_datetime(file_item.get("modifiedTime")),
+                    "md5_checksum": file_item.get("md5Checksum"),
+                    "web_view_link": file_item.get("webViewLink"),
+                },
+                permissions=self._resolve_permissions(file_item),
+            )
+
     def _process_folder(self, task: FolderTask) -> Iterator[FolderTask]:
         """Process a single folder, yielding child folder tasks.
 
@@ -291,12 +361,73 @@ class DriveIndexer:
                     files_in_folder += 1
                     self._stats.files_found += 1
 
-                    # Build file path
+                    mime = file_item["mimeType"]
+
+                    # --- Shortcut resolution ---
+                    if mime == SHORTCUT_MIME_TYPE:
+                        shortcut_details = file_item.get("shortcutDetails")
+                        if not shortcut_details:
+                            logger.debug(
+                                "Skipping shortcut %s — no shortcutDetails",
+                                file_item.get("id"),
+                            )
+                            continue
+
+                        target_id = shortcut_details.get("targetId")
+                        target_mime = shortcut_details.get("targetMimeType")
+
+                        if not target_id:
+                            logger.debug(
+                                "Skipping shortcut %s — missing targetId",
+                                file_item.get("id"),
+                            )
+                            continue
+
+                        # Cycle / duplicate guard: skip if we've already resolved
+                        # this target during the current crawl.
+                        if target_id in self._visited_shortcut_targets:
+                            logger.debug(
+                                "Skipping shortcut target %s — already visited",
+                                target_id,
+                            )
+                            continue
+                        self._visited_shortcut_targets.add(target_id)
+
+                        if target_mime == FOLDER_MIME_TYPE:
+                            # Enqueue the target folder into the BFS queue.
+                            # Use the shortcut's display name for the path segment
+                            # so the indexed path reflects where the shortcut lives.
+                            child_path = f"{task.path}{file_item['name']}/"
+                            child_task = FolderTask(
+                                folder_id=target_id,
+                                path=child_path,
+                                depth=task.depth + 1,
+                            )
+                            self.checkpoint.add_folder(
+                                child_task.folder_id,
+                                child_task.path,
+                                child_task.depth,
+                            )
+                            yield child_task
+                        else:
+                            # File shortcut: fetch full metadata for the target
+                            # and index it as if it lived in this folder.
+                            try:
+                                target_file = self._fetch_file_metadata(target_id)
+                                self._store_file_item(target_file, parent_path=task.path)
+                            except Exception as e:
+                                logger.warning(
+                                    "Failed to resolve shortcut target %s: %s",
+                                    target_id,
+                                    e,
+                                )
+                        continue  # shortcut itself is not indexed directly
+
+                    # --- Regular file / folder handling ---
                     file_path = f"{task.path}{file_item['name']}"
-                    if file_item["mimeType"] == FOLDER_MIME_TYPE:
+                    if mime == FOLDER_MIME_TYPE:
                         file_path += "/"
 
-                    # Add path to file data
                     file_item["_path"] = file_path
 
                     # Invoke callback
@@ -309,7 +440,7 @@ class DriveIndexer:
                             file_id=file_item["id"],
                             metadata={
                                 "name": file_item.get("name", ""),
-                                "mime_type": file_item.get("mimeType", ""),
+                                "mime_type": mime,
                                 "path": file_path,
                                 "parent_id": (file_item.get("parents") or [None])[0],
                                 "drive_id": file_item.get("driveId"),
@@ -330,8 +461,8 @@ class DriveIndexer:
                             permissions=self._resolve_permissions(file_item),
                         )
 
-                    # Queue child folders (but not shortcuts - they can cause loops)
-                    if file_item["mimeType"] == FOLDER_MIME_TYPE:
+                    # Queue child folders
+                    if mime == FOLDER_MIME_TYPE:
                         child_task = FolderTask(
                             folder_id=file_item["id"],
                             path=file_path,
@@ -383,6 +514,7 @@ class DriveIndexer:
             CrawlStats with summary of crawl results.
         """
         self._stats = CrawlStats()
+        self._visited_shortcut_targets = set()
 
         # Initialize queue with root folders
         queue: deque[FolderTask] = deque()

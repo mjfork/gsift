@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gsift"
-version = "0.1.0"
+version = "0.2.0"
 description = "Semantic search for Google Drive"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -37,6 +37,7 @@ dependencies = [
     "pydub>=0.25.0",
     "pyyaml>=6.0",
     "sqlalchemy>=2.0.40",
+    "rank-bm25>=0.2.2",
     "sentence-transformers>=5.2.0",
     "tenacity>=8.0.0",
     "typer>=0.21.0",
@@ -47,6 +48,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
     "pytest-cov>=4.0.0",
     "ruff>=0.4.0",
     "mypy>=1.10.0",
@@ -57,6 +59,9 @@ server = [
     "fastapi>=0.115.0",
     "uvicorn>=0.34.0",
     "psutil>=6.0.0",
+]
+mcp = [
+    "mcp>=1.0.0",
 ]
 client = [
     "httpx>=0.28.0",
@@ -69,6 +74,8 @@ gsift = "gsift.cli.main:cli"
 Homepage = "https://github.com/mjfork/gsift"
 Documentation = "https://github.com/mjfork/gsift#readme"
 Repository = "https://github.com/mjfork/gsift"
+"Bug Tracker" = "https://github.com/mjfork/gsift/issues"
+Changelog = "https://github.com/mjfork/gsift/blob/master/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]

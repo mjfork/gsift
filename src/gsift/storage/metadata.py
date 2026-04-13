@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from gsift.storage.models import Base, File, Permission, ProcessingStatus
@@ -60,9 +60,127 @@ class SQLiteMetadataStore:
 
         This method is idempotent - safe to call multiple times.
         Creates the parent directory if needed.
+        Runs lightweight ADD COLUMN migrations for new columns on existing DBs.
         """
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.engine.connect() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.commit()
         Base.metadata.create_all(self.engine)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Apply additive schema migrations for existing databases.
+
+        Uses try/except on OperationalError so migrations are idempotent —
+        safe to run against both new and existing databases.
+        """
+        import sqlalchemy as sa
+        from sqlalchemy.exc import OperationalError
+
+        column_migrations = [
+            "ALTER TABLE processing_status ADD COLUMN extracted_text TEXT",
+            "ALTER TABLE processing_status ADD COLUMN extracted_at DATETIME",
+            "ALTER TABLE processing_status ADD COLUMN perm_hash VARCHAR(64)",
+            "ALTER TABLE files ADD COLUMN permissions_refreshed_at DATETIME",
+        ]
+        with self.engine.connect() as conn:
+            for sql in column_migrations:
+                try:
+                    conn.execute(sa.text(sql))
+                    conn.commit()
+                except OperationalError:
+                    pass  # Column already exists
+
+            # jobs table: tracks async background jobs (reindex, upload processing).
+            # CREATE TABLE IF NOT EXISTS is idempotent; no try/except needed.
+            conn.execute(sa.text("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    job_type TEXT NOT NULL DEFAULT 'reindex',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    error TEXT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT
+                )
+            """))
+            conn.commit()
+
+    # ── Job store ─────────────────────────────────────────────────────────────
+
+    def create_job(self, job_id: str, job_type: str = "reindex") -> None:
+        """Insert a new job record with status='running'.
+
+        Args:
+            job_id: Unique job identifier (UUID string).
+            job_type: Type label (e.g. 'reindex', 'upload').
+        """
+        import sqlalchemy as sa
+        from datetime import timezone
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self.engine.connect() as conn:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO jobs (id, job_type, status, started_at) VALUES (:id, :jt, 'running', :now)"
+                ),
+                {"id": job_id, "jt": job_type, "now": now},
+            )
+            conn.commit()
+
+    def update_job(
+        self,
+        job_id: str,
+        status: str,
+        error: Optional[str] = None,
+        finished_at: Optional[str] = None,
+    ) -> None:
+        """Update a job's status and optional error/finish time.
+
+        Args:
+            job_id: Job identifier to update.
+            status: New status ('running', 'done', 'error').
+            error: Error message if status is 'error'.
+            finished_at: ISO timestamp when the job finished.
+        """
+        import sqlalchemy as sa
+
+        with self.engine.connect() as conn:
+            conn.execute(
+                sa.text(
+                    "UPDATE jobs SET status=:s, error=:e, finished_at=:f WHERE id=:id"
+                ),
+                {"s": status, "e": error, "f": finished_at, "id": job_id},
+            )
+            conn.commit()
+
+    def get_job(self, job_id: str) -> Optional[dict]:
+        """Retrieve a job record by ID.
+
+        Args:
+            job_id: Job identifier to look up.
+
+        Returns:
+            Dict with keys status, error, started_at, finished_at, job_type.
+            None if the job_id is not found.
+        """
+        import sqlalchemy as sa
+
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                sa.text("SELECT id, job_type, status, error, started_at, finished_at FROM jobs WHERE id=:id"),
+                {"id": job_id},
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row[0],
+            "job_type": row[1],
+            "status": row[2],
+            "error": row[3],
+            "started_at": row[4],
+            "finished_at": row[5],
+        }
 
     def get_file(self, file_id: str) -> Optional[dict]:
         """Retrieve file metadata by Google Drive file ID.
@@ -89,6 +207,7 @@ class SQLiteMetadataStore:
                     "md5_checksum": result.md5_checksum,
                     "web_view_link": result.web_view_link,
                     "indexed_at": result.indexed_at,
+                    "source": result.source,
                 }
             return None
 
@@ -159,8 +278,12 @@ class SQLiteMetadataStore:
             permissions: List of permission dictionaries from Drive API.
         """
         with Session(self.engine) as session:
-            # Upsert file
-            file_data = {"file_id": file_id, **metadata}
+            # Upsert file — stamp permissions_refreshed_at since we have fresh permission data
+            file_data = {
+                "file_id": file_id,
+                "permissions_refreshed_at": datetime.utcnow(),
+                **metadata,
+            }
             file_obj = File(**file_data)
             file_obj = session.merge(file_obj)
 
@@ -227,6 +350,7 @@ class SQLiteMetadataStore:
                 "web_view_link": result.web_view_link,
                 "indexed_at": result.indexed_at,
                 "summary": result.summary,
+                "source": result.source,
                 "permissions": [
                     {
                         "permission_id": p.permission_id,
@@ -325,6 +449,32 @@ class SQLiteMetadataStore:
 
             return query.all()
 
+    def get_processing_status(self, file_id: str) -> Optional[dict]:
+        """Return processing status for a single file.
+
+        Args:
+            file_id: The file ID to look up.
+
+        Returns:
+            Dict with extraction_status, summary_status, embedding_status
+            and corresponding error fields, or None if no record exists.
+        """
+        with Session(self.engine) as session:
+            ps = session.get(ProcessingStatus, file_id)
+            if ps is None:
+                return None
+            return {
+                "file_id": ps.file_id,
+                "extraction_status": ps.extraction_status,
+                "extraction_error": ps.extraction_error,
+                "summary_status": ps.summary_status,
+                "summary_error": ps.summary_error,
+                "embedding_status": ps.embedding_status,
+                "embedding_error": ps.embedding_error,
+                "last_attempt": ps.last_attempt.isoformat() if ps.last_attempt else None,
+                "attempts": ps.attempts,
+            }
+
     def update_processing_status(
         self,
         file_id: str,
@@ -373,6 +523,31 @@ class SQLiteMetadataStore:
 
             session.commit()
 
+    def update_extracted_text(
+        self,
+        file_id: str,
+        extracted_text: str,
+        extracted_at: Optional[datetime] = None,
+    ) -> None:
+        """Persist the extracted text for a file to avoid re-extraction on retry.
+
+        Args:
+            file_id: The Google Drive file ID.
+            extracted_text: Raw text extracted from the file.
+            extracted_at: Timestamp of extraction (defaults to utcnow).
+        """
+        from datetime import datetime as _datetime
+
+        with Session(self.engine) as session:
+            status = session.get(ProcessingStatus, file_id)
+            if not status:
+                status = ProcessingStatus(file_id=file_id, attempts=0)
+                session.add(status)
+
+            status.extracted_text = extracted_text
+            status.extracted_at = extracted_at or _datetime.utcnow()
+            session.commit()
+
     def get_files_for_embedding(
         self,
         retry_failed: bool = False,
@@ -391,7 +566,8 @@ class SQLiteMetadataStore:
         """
         with Session(self.engine) as session:
             query = session.query(File).options(
-                joinedload(File.processing_status)
+                joinedload(File.processing_status),
+                joinedload(File.permissions),
             ).outerjoin(ProcessingStatus)
 
             # Filter to specific file IDs if provided
@@ -429,6 +605,7 @@ class SQLiteMetadataStore:
         embedding_status: Optional[str] = None,
         embedding_error: Optional[str] = None,
         embedding_hash: Optional[str] = None,
+        perm_hash: Optional[str] = None,
     ) -> None:
         """Update embedding status for a file.
 
@@ -436,7 +613,9 @@ class SQLiteMetadataStore:
             file_id: The Google Drive file ID.
             embedding_status: New status (pending/completed/failed).
             embedding_error: Error message if failed.
-            embedding_hash: SHA256 hash of embedded content.
+            embedding_hash: SHA256 hash of embedded content (path+name+summary).
+            perm_hash: SHA256 hash of permission set; stored to detect ACL changes
+                that require re-embedding even when content is unchanged.
         """
         with Session(self.engine) as session:
             # Get or create ProcessingStatus
@@ -451,7 +630,120 @@ class SQLiteMetadataStore:
                 status.embedding_error = embedding_error
             if embedding_hash:
                 status.embedding_hash = embedding_hash
+            if perm_hash:
+                status.perm_hash = perm_hash
 
+            session.commit()
+
+    def get_embedded_files(self) -> List[File]:
+        """Return all files whose embedding is complete.
+
+        Used by ``gsift embed --migrate-permissions`` to backfill permission
+        metadata on existing ChromaDB documents without re-running the LLM.
+
+        Returns:
+            List of File objects with eagerly loaded ``processing_status``
+            and ``permissions`` relationships.
+        """
+        with Session(self.engine) as session:
+            return (
+                session.query(File)
+                .options(
+                    joinedload(File.processing_status),
+                    joinedload(File.permissions),
+                )
+                .join(ProcessingStatus)
+                .filter(ProcessingStatus.embedding_status == "completed")
+                .all()
+            )
+
+    def get_files_needing_permission_refresh(
+        self,
+        interval_hours: int = 24,
+        batch_size: int = 100,
+    ) -> list[str]:
+        """Return file IDs whose permissions are stale and need refreshing.
+
+        Selects files where permissions_refreshed_at IS NULL or older than
+        interval_hours. Returns at most batch_size file IDs, ordered by
+        permissions_refreshed_at ascending (oldest first).
+
+        Args:
+            interval_hours: Age threshold in hours. Files last refreshed more
+                than this many hours ago are included.
+            batch_size: Maximum number of file IDs to return.
+
+        Returns:
+            List of file_id strings needing a permission refresh.
+        """
+        from datetime import timedelta
+        from sqlalchemy import or_
+
+        cutoff = datetime.utcnow() - timedelta(hours=interval_hours)
+
+        with Session(self.engine) as session:
+            stmt = (
+                select(File.file_id)
+                .where(
+                    or_(
+                        File.permissions_refreshed_at.is_(None),
+                        File.permissions_refreshed_at < cutoff,
+                    )
+                )
+                .order_by(File.permissions_refreshed_at.asc().nullsfirst())
+                .limit(batch_size)
+            )
+            return list(session.scalars(stmt).all())
+
+    def refresh_file_permissions(
+        self,
+        file_id: str,
+        permissions: list[dict],
+    ) -> None:
+        """Replace permissions for a file and stamp permissions_refreshed_at.
+
+        Called by the periodic permission refresh batch. Does NOT touch any
+        other file metadata fields (unlike upsert_file_with_permissions).
+
+        Args:
+            file_id: The Google Drive file ID.
+            permissions: Fresh list of permission dicts from Drive API.
+                Pass an empty list to clear all permissions (e.g. on 403).
+        """
+        with Session(self.engine) as session:
+            file_obj = session.get(File, file_id)
+            if not file_obj:
+                return
+
+            # Replace permissions
+            session.query(Permission).filter(
+                Permission.file_id == file_id
+            ).delete()
+
+            for perm in permissions:
+                inherited = False
+                inherited_from = None
+                for detail in perm.get("permissionDetails", []):
+                    if detail.get("inherited"):
+                        inherited = True
+                        inherited_from = detail.get("inheritedFrom")
+                        break
+
+                session.add(Permission(
+                    file_id=file_id,
+                    permission_id=perm.get("id", ""),
+                    type=perm.get("type", "unknown"),
+                    role=perm.get("role", "reader"),
+                    email_address=perm.get("emailAddress"),
+                    domain=perm.get("domain"),
+                    display_name=perm.get("displayName"),
+                    inherited=inherited,
+                    inherited_from=inherited_from,
+                    expiration_time=_parse_datetime(perm.get("expirationTime")),
+                    deleted=perm.get("deleted", False),
+                ))
+
+            file_obj.permissions_refreshed_at = datetime.utcnow()
             session.commit()
 
     def get_status_stats(self) -> dict:
@@ -541,6 +833,142 @@ class SQLiteMetadataStore:
                 "last_crawl_time": last_indexed.isoformat() if last_indexed else None,
                 "last_process_time": last_processed.isoformat() if last_processed else None,
             }
+
+    def get_corpus_texts(self) -> list[tuple[str, str]]:
+        """Get (file_id, text) pairs for building the BM25 index.
+
+        Returns every file that has extracted_text or a summary, concatenating
+        both fields so that keyword queries can match either source.
+
+        Returns:
+            List of (file_id, document_text) tuples.  Only files with at least
+            one non-empty text source are included.
+        """
+        with Session(self.engine) as session:
+            stmt = (
+                select(File.file_id, ProcessingStatus.extracted_text, File.summary)
+                .outerjoin(ProcessingStatus, File.file_id == ProcessingStatus.file_id)
+                .where(
+                    (ProcessingStatus.extracted_text.isnot(None))
+                    | (File.summary.isnot(None))
+                )
+            )
+            rows = session.execute(stmt).all()
+
+        corpus: list[tuple[str, str]] = []
+        for file_id, extracted_text, summary in rows:
+            parts = []
+            if extracted_text:
+                parts.append(extracted_text)
+            if summary:
+                parts.append(summary)
+            if parts:
+                corpus.append((file_id, "\n".join(parts)))
+        return corpus
+
+    def get_pipeline_breakdown(self) -> dict:
+        """Get per-stage processing status counts.
+
+        Returns a dict with keys 'extraction', 'summary', 'embedding', each
+        mapping to a dict of {status_value: count} for that stage.
+        """
+        with Session(self.engine) as session:
+            extraction_rows = (
+                session.query(ProcessingStatus.extraction_status, __import__("sqlalchemy").func.count(ProcessingStatus.file_id))
+                .group_by(ProcessingStatus.extraction_status)
+                .all()
+            )
+            summary_rows = (
+                session.query(ProcessingStatus.summary_status, __import__("sqlalchemy").func.count(ProcessingStatus.file_id))
+                .group_by(ProcessingStatus.summary_status)
+                .all()
+            )
+            embedding_rows = (
+                session.query(ProcessingStatus.embedding_status, __import__("sqlalchemy").func.count(ProcessingStatus.file_id))
+                .group_by(ProcessingStatus.embedding_status)
+                .all()
+            )
+            return {
+                "extraction": {status: count for status, count in extraction_rows},
+                "summary": {status: count for status, count in summary_rows},
+                "embedding": {status: count for status, count in embedding_rows},
+            }
+
+    def get_failed_files(self, limit: int = 50) -> List[dict]:
+        """Get files with any failed processing status, newest attempts first.
+
+        Args:
+            limit: Maximum number of files to return.
+
+        Returns:
+            List of dicts with file metadata and per-stage error details.
+        """
+        from sqlalchemy import or_
+
+        with Session(self.engine) as session:
+            rows = (
+                session.query(File, ProcessingStatus)
+                .join(ProcessingStatus, File.file_id == ProcessingStatus.file_id)
+                .filter(
+                    or_(
+                        ProcessingStatus.extraction_status == "failed",
+                        ProcessingStatus.summary_status == "failed",
+                        ProcessingStatus.embedding_status == "failed",
+                    )
+                )
+                .order_by(ProcessingStatus.last_attempt.desc())
+                .limit(limit)
+                .all()
+            )
+
+            result = []
+            for f, ps in rows:
+                errors = []
+                if ps.extraction_status == "failed":
+                    errors.append({"stage": "extraction", "error": ps.extraction_error})
+                if ps.summary_status == "failed":
+                    errors.append({"stage": "summary", "error": ps.summary_error})
+                if ps.embedding_status == "failed":
+                    errors.append({"stage": "embedding", "error": ps.embedding_error})
+                result.append({
+                    "file_id": f.file_id,
+                    "name": f.name,
+                    "path": f.path,
+                    "mime_type": f.mime_type,
+                    "errors": errors,
+                    "last_attempt": ps.last_attempt.isoformat() if ps.last_attempt else None,
+                })
+            return result
+
+    def reset_file_for_requeue(self, file_id: str) -> bool:
+        """Reset all failed processing stages back to pending.
+
+        Clears error messages alongside the status reset so the file will be
+        picked up on the next run of ``gsift process`` / ``gsift embed``.
+
+        Args:
+            file_id: The Google Drive file ID.
+
+        Returns:
+            True if the file was found and updated, False if not found.
+        """
+        with Session(self.engine) as session:
+            status = session.get(ProcessingStatus, file_id)
+            if not status:
+                return False
+
+            if status.extraction_status == "failed":
+                status.extraction_status = "pending"
+                status.extraction_error = None
+            if status.summary_status == "failed":
+                status.summary_status = "pending"
+                status.summary_error = None
+            if status.embedding_status == "failed":
+                status.embedding_status = "pending"
+                status.embedding_error = None
+
+            session.commit()
+            return True
 
     def close(self) -> None:
         """Clean up resources (dispose of engine).
@@ -730,6 +1158,7 @@ class SQLiteMetadataStore:
                     "modified_time": f.modified_time,
                     "web_view_link": f.web_view_link,
                     "summary": f.summary,
+                    "source": f.source,
                     "permissions": [
                         {
                             "type": p.type,
