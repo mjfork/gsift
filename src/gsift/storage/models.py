@@ -39,6 +39,8 @@ class File(Base):
     web_view_link: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     indexed_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
     summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(String(16), default="drive")
+    permissions_refreshed_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
     # Relationships
     permissions: Mapped[List["Permission"]] = relationship(
@@ -131,6 +133,12 @@ class ProcessingStatus(Base):
     embedding_status: Mapped[str] = mapped_column(String(16), default="pending")
     embedding_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     embedding_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    # SHA256 of sorted permission set — triggers re-embed when permissions change
+    perm_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+    # Persisted extracted text (avoids re-extraction on --retry-summaries)
+    extracted_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    extracted_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
     # Relationship back to File
     file: Mapped["File"] = relationship(back_populates="processing_status")
