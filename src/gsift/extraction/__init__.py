@@ -35,6 +35,7 @@ from gsift.extraction.media import (
     IMAGE_MIME_TYPES,
     VIDEO_MIME_TYPES,
 )
+from gsift.extraction.local import LocalExtractor
 
 # All supported MIME types (documents + media)
 SUPPORTED_MIME_TYPES = frozenset([
@@ -75,4 +76,5 @@ __all__ = [
     "PLAIN_TEXT_MIME",
     "IMAGE_MIME_TYPES",
     "VIDEO_MIME_TYPES",
+    "LocalExtractor",
 ]

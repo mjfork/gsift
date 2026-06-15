@@ -1,0 +1,33 @@
+services:
+  gsift:
+    image: gsift:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    ports:
+      - "8080:8080"
+    volumes:
+      # Mount your config directory (must contain config.yaml).
+      - ./config:/config:ro
+      # Named volume for index data (ChromaDB, SQLite, OAuth tokens).
+      - gsift-data:/data
+    environment:
+      # Required: pass secrets via .env file (see .env.example).
+      GSIFT_API_KEY: "${GSIFT_API_KEY}"
+      GSIFT_ADMIN_API_KEY: "${GSIFT_ADMIN_API_KEY}"
+      # Optional overrides (defaults shown):
+      # GSIFT_CONFIG_FILE: /config/config.yaml
+      # GSIFT_DATA_DIR: /data
+      # GSIFT_CORS_ORIGINS: "http://localhost,http://127.0.0.1"
+      # GSIFT_EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  gsift-data:

@@ -134,6 +134,43 @@ class DriveService:
             page_token = response.get("nextPageToken")
 
 
+    def get_file_permissions(self, file_id: str) -> Optional[list[dict]]:
+        """Fetch current permissions for a single file from the Drive API.
+
+        Used by the periodic permission refresh batch to get fresh ACLs without
+        re-fetching full file metadata.
+
+        Args:
+            file_id: Google Drive file ID.
+
+        Returns:
+            List of permission dicts on success.
+            None if the file is no longer accessible (403) or not found (404) —
+            callers should clear or delete the file's permissions in that case.
+
+        Raises:
+            HttpError: For unexpected API errors (not 403/404).
+        """
+        from googleapiclient.errors import HttpError
+
+        PERM_FIELDS = (
+            "permissions(id,type,role,emailAddress,domain,displayName,"
+            "expirationTime,deleted,"
+            "permissionDetails(permissionType,role,inherited,inheritedFrom))"
+        )
+        try:
+            result = self._service.files().get(
+                fileId=file_id,
+                fields=PERM_FIELDS,
+                supportsAllDrives=True,
+            ).execute()
+            return result.get("permissions", [])
+        except HttpError as e:
+            if e.resp.status in (403, 404):
+                return None
+            raise
+
+
 def create_drive_service(
     service_account_path: Optional[str | Path] = None,
     oauth_credentials: Optional[OAuthCredentials] = None,
