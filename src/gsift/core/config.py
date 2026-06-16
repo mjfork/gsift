@@ -6,6 +6,7 @@ This module provides XDG-compliant configuration handling:
 - YAML configuration with Pydantic validation
 """
 
+import os
 import re
 from pathlib import Path
 from typing import Optional
@@ -67,12 +68,17 @@ def get_config_dir() -> Path:
 def get_data_dir(profile: str = "default") -> Path:
     """Get XDG data directory for a profile (~/.local/share/gsift/<profile>/).
 
+    If GSIFT_DATA_DIR is set, it overrides the XDG base directory.
+
     Args:
         profile: Profile name for data isolation.
 
     Returns:
         Path to the profile's data directory.
     """
+    base = os.environ.get("GSIFT_DATA_DIR")
+    if base:
+        return Path(base) / profile
     return Path(user_data_dir(APP_NAME)) / profile
 
 
@@ -173,6 +179,31 @@ class MediaConfig(BaseModel):
     )
 
 
+class ServerConfig(BaseModel):
+    """HTTP server configuration."""
+
+    api_key: Optional[str] = Field(
+        default=None,
+        description="API key for Bearer token auth. None = no auth required.",
+    )
+    admin_api_key: Optional[str] = Field(
+        default=None,
+        description="Separate API key for /admin/* routes. None = no auth required.",
+    )
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost", "http://127.0.0.1"],
+        description="Allowed CORS origins. Defaults to localhost only.",
+    )
+    host: str = Field(
+        default="127.0.0.1",
+        description="Bind address. Use 0.0.0.0 for all interfaces, 127.0.0.1 for local only.",
+    )
+    require_tailscale: bool = Field(
+        default=False,
+        description="Require Tailscale interface for binding (legacy behavior).",
+    )
+
+
 class IndexPathConfig(BaseModel):
     """Configuration for a single Drive path to index."""
 
@@ -191,6 +222,18 @@ class IndexConfig(BaseModel):
     paths: list[IndexPathConfig] = Field(
         default_factory=list,
         description="Drive paths to crawl",
+    )
+    permission_refresh_enabled: bool = Field(
+        default=True,
+        description="Enable periodic permission refresh for indexed files",
+    )
+    permission_refresh_interval_hours: int = Field(
+        default=24,
+        description="Refresh permissions for files not updated in this many hours",
+    )
+    permission_refresh_batch_size: int = Field(
+        default=100,
+        description="Maximum files to refresh per sync run (prevents quota exhaustion)",
     )
 
     @field_validator('paths', mode='before')
@@ -235,6 +278,10 @@ class ProfileConfig(BaseModel):
         default_factory=MediaConfig,
         description="Media processing configuration for images/videos",
     )
+    server: ServerConfig = Field(
+        default_factory=ServerConfig,
+        description="HTTP server configuration",
+    )
 
 
 class GsiftConfig(BaseModel):
@@ -265,20 +312,83 @@ def load_config(config_path: Optional[Path] = None) -> GsiftConfig:
 
     If the config file doesn't exist or is empty, returns default configuration.
     """
+    # GSIFT_CONFIG_FILE overrides the config file path (used in Docker deployments
+    # to point at a volume-mounted config rather than the XDG default).
+    if config_path is None:
+        config_file_env = os.environ.get("GSIFT_CONFIG_FILE")
+        config_path = Path(config_file_env) if config_file_env else get_config_file()
+
+    if not config_path.exists():
+        config = GsiftConfig()
+    else:
+        with open(config_path) as f:
+            raw = yaml.safe_load(f)
+
+        # Handle empty YAML files
+        if raw is None:
+            config = GsiftConfig()
+        else:
+            config = GsiftConfig.model_validate(raw)
+
+    # If env var overrides are set but no profiles exist (e.g. Docker deployment
+    # with only env vars and no config.yaml volume mount), auto-create the default
+    # profile so the overrides below have something to apply to.
+    _env_overrides = (
+        os.environ.get("GSIFT_API_KEY"),
+        os.environ.get("GSIFT_ADMIN_API_KEY"),
+        os.environ.get("GSIFT_CORS_ORIGINS"),
+        os.environ.get("GSIFT_EMBEDDING_MODEL"),
+    )
+    if not config.profiles and any(_env_overrides):
+        config.profiles[config.default_profile] = ProfileConfig()
+
+    # Apply GSIFT_EMBEDDING_MODEL env var override (takes precedence over config file).
+    # This allows switching models without editing config, e.g. in CI or migrations.
+    embedding_model_env = os.environ.get("GSIFT_EMBEDDING_MODEL")
+    if embedding_model_env:
+        for profile in config.profiles.values():
+            profile.embedding.model = embedding_model_env
+
+    # Apply GSIFT_API_KEY / GSIFT_ADMIN_API_KEY env var overrides.
+    # Env vars take precedence over config file so secrets can be injected
+    # without writing them to disk (e.g. Docker secrets, CI environments).
+    gsift_api_key_env = os.environ.get("GSIFT_API_KEY")
+    if gsift_api_key_env:
+        for profile in config.profiles.values():
+            profile.server.api_key = gsift_api_key_env
+
+    gsift_admin_key_env = os.environ.get("GSIFT_ADMIN_API_KEY")
+    if gsift_admin_key_env:
+        for profile in config.profiles.values():
+            profile.server.admin_api_key = gsift_admin_key_env
+
+    # GSIFT_CORS_ORIGINS: comma-separated list overrides cors_origins in config.
+    # Example: GSIFT_CORS_ORIGINS="https://app.example.com,https://admin.example.com"
+    cors_origins_env = os.environ.get("GSIFT_CORS_ORIGINS")
+    if cors_origins_env:
+        origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
+        for profile in config.profiles.values():
+            profile.server.cors_origins = origins
+
+    return config
+
+
+def save_config(config: GsiftConfig, config_path: Optional[Path] = None) -> None:
+    """Save configuration to YAML file.
+
+    Args:
+        config: The GsiftConfig instance to serialize and write.
+        config_path: Path to config file. If None, uses default XDG location.
+    """
     if config_path is None:
         config_path = get_config_file()
 
-    if not config_path.exists():
-        return GsiftConfig()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with open(config_path) as f:
-        raw = yaml.safe_load(f)
-
-    # Handle empty YAML files
-    if raw is None:
-        return GsiftConfig()
-
-    return GsiftConfig.model_validate(raw)
+    # Serialize to dict, dropping fields that are None so the YAML stays minimal
+    raw = config.model_dump(exclude_none=True)
+    with open(config_path, "w") as f:
+        yaml.dump(raw, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
 
 def ensure_data_dir(profile: str = "default") -> Path:
